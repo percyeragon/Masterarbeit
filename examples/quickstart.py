@@ -5,6 +5,12 @@ Quick Start Example: Semantic Matching Pipeline
 Demonstrates how to use the semantic matching pipeline to find the best matching candidates for a job.
 """
 
+import sys
+from pathlib import Path
+
+# Add parent directory to path so we can import src module
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 from src.models import JobPosting, CandidateProfile
 from src.services import MatchingService
 
