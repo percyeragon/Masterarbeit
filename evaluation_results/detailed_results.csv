@@ -1,0 +1,61 @@
+model_name,query_id,precision,recall,f1
+BM25,query_00,0.4,0.8,0.5333333333333333
+Dense Embedding,query_00,0.1,0.2,0.13333333333333333
+Keyword Baseline,query_00,0.4,0.8,0.5333333333333333
+BM25,query_01,0.4,0.8,0.5333333333333333
+Dense Embedding,query_01,0.0,0.0,0.0
+Keyword Baseline,query_01,0.4,0.8,0.5333333333333333
+BM25,query_02,0.4,0.8,0.5333333333333333
+Dense Embedding,query_02,0.2,0.4,0.26666666666666666
+Keyword Baseline,query_02,0.4,0.8,0.5333333333333333
+BM25,query_03,0.5,1.0,0.6666666666666666
+Dense Embedding,query_03,0.0,0.0,0.0
+Keyword Baseline,query_03,0.5,1.0,0.6666666666666666
+BM25,query_04,0.5,1.0,0.6666666666666666
+Dense Embedding,query_04,0.0,0.0,0.0
+Keyword Baseline,query_04,0.5,1.0,0.6666666666666666
+BM25,query_05,0.4,0.8,0.5333333333333333
+Dense Embedding,query_05,0.0,0.0,0.0
+Keyword Baseline,query_05,0.4,0.8,0.5333333333333333
+BM25,query_06,0.4,0.8,0.5333333333333333
+Dense Embedding,query_06,0.0,0.0,0.0
+Keyword Baseline,query_06,0.4,0.8,0.5333333333333333
+BM25,query_07,0.4,0.8,0.5333333333333333
+Dense Embedding,query_07,0.0,0.0,0.0
+Keyword Baseline,query_07,0.4,0.8,0.5333333333333333
+BM25,query_08,0.1,0.2,0.13333333333333333
+Dense Embedding,query_08,0.0,0.0,0.0
+Keyword Baseline,query_08,0.1,0.2,0.13333333333333333
+BM25,query_09,0.1,0.2,0.13333333333333333
+Dense Embedding,query_09,0.0,0.0,0.0
+Keyword Baseline,query_09,0.1,0.2,0.13333333333333333
+BM25,query_10,0.5,1.0,0.6666666666666666
+Dense Embedding,query_10,0.1,0.2,0.13333333333333333
+Keyword Baseline,query_10,0.5,1.0,0.6666666666666666
+BM25,query_11,0.5,1.0,0.6666666666666666
+Dense Embedding,query_11,0.1,0.2,0.13333333333333333
+Keyword Baseline,query_11,0.4,0.8,0.5333333333333333
+BM25,query_12,0.3,0.6,0.4
+Dense Embedding,query_12,0.0,0.0,0.0
+Keyword Baseline,query_12,0.3,0.6,0.4
+BM25,query_13,0.5,1.0,0.6666666666666666
+Dense Embedding,query_13,0.1,0.2,0.13333333333333333
+Keyword Baseline,query_13,0.5,1.0,0.6666666666666666
+BM25,query_14,0.2,0.4,0.26666666666666666
+Dense Embedding,query_14,0.0,0.0,0.0
+Keyword Baseline,query_14,0.2,0.4,0.26666666666666666
+BM25,query_15,0.4,0.8,0.5333333333333333
+Dense Embedding,query_15,0.1,0.2,0.13333333333333333
+Keyword Baseline,query_15,0.4,0.8,0.5333333333333333
+BM25,query_16,0.5,1.0,0.6666666666666666
+Dense Embedding,query_16,0.0,0.0,0.0
+Keyword Baseline,query_16,0.2,0.4,0.26666666666666666
+BM25,query_17,0.2,0.4,0.26666666666666666
+Dense Embedding,query_17,0.0,0.0,0.0
+Keyword Baseline,query_17,0.2,0.4,0.26666666666666666
+BM25,query_18,0.3,0.6,0.4
+Dense Embedding,query_18,0.0,0.0,0.0
+Keyword Baseline,query_18,0.1,0.2,0.13333333333333333
+BM25,query_19,0.5,1.0,0.6666666666666666
+Dense Embedding,query_19,0.0,0.0,0.0
+Keyword Baseline,query_19,0.5,1.0,0.6666666666666666
