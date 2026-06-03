@@ -10,11 +10,11 @@ Diese Masterarbeit entwickelt einen **KI-basierten Ansatz** zur semantischen Suc
 
 ### Kernmerkmale
 
-✅ **Semantische Embeddings** - Gemeinsamer Vektorraum für Jobs und Kandidaten  
-✅ **Dense Retrieval** - Semantic similarity search mit Transformers  
-✅ **Sparse Retrieval** - BM25-basierte Keyword-Suche  
-✅ **Hybrid Retrieval** - Kombination beider Ansätze mit RRF-Fusion  
-✅ **Flexible Matching** - Bidirektionales Matching (Job→Kandidaten und Kandidat→Jobs)  
+**Semantische Embeddings** - Gemeinsamer Vektorraum für Jobs und Kandidaten  
+**Dense Retrieval** - Semantic similarity search mit Transformers  
+**Sparse Retrieval** - BM25-basierte Keyword-Suche  
+**Hybrid Retrieval** - Kombination beider Ansätze mit RRF-Fusion  
+**Flexible Matching** - Bidirektionales Matching (Job→Kandidaten und Kandidat→Jobs)  
 
 ## Technologie-Stack
 
@@ -97,12 +97,13 @@ tests/
 - [x] Hybrid Retrieval (RRF-Fusion)
 - [x] Matching Service
 - [x] Integration Tests
+- [x] Evaluation Metriken (Precision@K, Recall@K, MRR)
 
 ## Phase 2: Erweiterte Features (geplant)
 
 - [ ] Retrieval-Augmented Generation (RAG)
 - [ ] Explainability Framework
-- [ ] Evaluation Metriken
+
 - [ ] Web API
 - [ ] UI Dashboard
 
