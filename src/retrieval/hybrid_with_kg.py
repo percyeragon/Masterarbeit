@@ -1,21 +1,28 @@
 import numpy as np
-from retrieval.knowledge_graph import SkillKnowledgeGraph
+
+from retrieval.cross_encoder_reranker import CrossEncoderReranker
+from retrieval.semantic_skill_kg import SemanticSkillKG
 
 
 class HybridWithKG:
 
-    def __init__(self, bm25, dense, corpus, kg_weight=0.8):
+    def __init__(self, bm25, dense, corpus):
 
         self.bm25 = bm25
         self.dense = dense
         self.corpus = corpus
 
-        self.kg_weight = kg_weight
+        # KG (semantic)
+        self.kg = SemanticSkillKG(corpus)
 
-        self.kg = SkillKnowledgeGraph(corpus)
+        # Cross-Encoder reranker
+        self.reranker = CrossEncoderReranker()
+
+        # KG weight (controlled, small!)
+        self.kg_weight = 0.3
 
     # =====================================================
-    # RRF (robust fusion baseline)
+    # Reciprocal Rank Fusion (RRF)
     # =====================================================
     def rrf(self, results, k=60):
 
@@ -27,12 +34,12 @@ class HybridWithKG:
         return scores
 
     # =====================================================
-    # MAIN SEARCH
+    # MAIN SEARCH PIPELINE
     # =====================================================
     def search(self, query, k=10):
 
         # -------------------------
-        # BASE RETRIEVALS
+        # BASE RETRIEVAL
         # -------------------------
         bm25_res = self.bm25.search(query, k=50)
         dense_res = self.dense.search(query, k=50)
@@ -43,7 +50,7 @@ class HybridWithKG:
         dense_scores = self.rrf(dense_res)
 
         # -------------------------
-        # FUSE BASE SIGNALS
+        # FUSE BASE SCORES
         # -------------------------
         for doc_id, score in bm25_scores.items():
             scores[doc_id] = scores.get(doc_id, 0) + score
@@ -52,32 +59,43 @@ class HybridWithKG:
             scores[doc_id] = scores.get(doc_id, 0) + score
 
         # =====================================================
-        # KG BOOST (FIXED + NOW MEANINGFUL)
+        # KG RE-RANKING (controlled influence)
         # =====================================================
 
         query_skills = self.kg.extract_query_skills(query)
 
-        # DEBUG (optional, can remove later)
-        # print("QUERY SKILLS:", query_skills)
+        # restrict KG to top candidates only (noise reduction)
+        top_candidates = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:50]
 
-        for doc_id in scores.keys():
+        top_doc_ids = [d for d, _ in top_candidates]
 
-            doc = self.corpus[doc_id]
-            doc_skills = doc.get("skills_list", [])
+        for doc_id in top_doc_ids:
+
+            doc_skills = self.corpus[doc_id].get("skills_list", [])
 
             kg_score = self.kg.similarity(query_skills, doc_skills)
 
-            kg_score = min(kg_score, 0.2)  # CAP
+            # safety: prevent over-influence
+            kg_score = min(kg_score, 0.25)
+
             scores[doc_id] += self.kg_weight * kg_score
 
-            # only apply if meaningful signal exists
-            if kg_score > 0:
+        # =====================================================
+        # FINAL CANDIDATE SET (before neural rerank)
+        # =====================================================
 
-                scores[doc_id] += self.kg_weight * kg_score
-
-        # -------------------------
-        # FINAL RANKING
-        # -------------------------
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        top_for_rerank = [d for d, _ in ranked[:50]]
 
-        return [doc_id for doc_id, _ in ranked[:k]]
+        # =====================================================
+        # CROSS-ENCODER RE-RANKING (FINAL STEP)
+        # =====================================================
+
+        final_docs = self.reranker.rerank(
+            query=query,
+            corpus=self.corpus,
+            doc_ids=top_for_rerank,
+            top_k=k
+        )
+
+        return final_docs
