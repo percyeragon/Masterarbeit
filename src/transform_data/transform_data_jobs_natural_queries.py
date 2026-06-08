@@ -1,4 +1,3 @@
-```python
 import pandas as pd
 import json
 import random
@@ -9,9 +8,9 @@ from pathlib import Path
 # CONFIG
 # =====================================================
 
-CSV_PATH = "data/raw/data_jobs_1000.csv"
+CSV_PATH = "../../data/raw/data_jobs_1000.csv"
 
-OUTPUT_DIR = Path("data/processed/jobs_beir_natural")
+OUTPUT_DIR = Path("../../data/processed/jobs_beir_natural")
 
 OUTPUT_CORPUS = OUTPUT_DIR / "corpus.jsonl"
 OUTPUT_QUERIES = OUTPUT_DIR / "queries.jsonl"
@@ -78,6 +77,7 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
         doc = {
             "_id": f"job_{idx}",
             "title": str(row.get("job_title_short", "")),
+            "skills_list":  row['skills_list'],
             "text": (
                 f"Job Title: {row.get('job_title','')}. "
                 f"Location: {row.get('job_location','')}. "
@@ -85,7 +85,7 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
                 f"Required Skills: {', '.join(row['skills_list'])}. "
                 f"Remote: {row.get('job_work_from_home', False)}. "
                 f"Schedule: {row.get('job_schedule_type','')}."
-            )
+            ),
         }
 
         f.write(json.dumps(doc, ensure_ascii=False) + "\n")
@@ -196,4 +196,3 @@ print(f"Qrels: {len(df)}")
 
 print("\nDone.")
 print(f"Saved to: {OUTPUT_DIR}")
-```

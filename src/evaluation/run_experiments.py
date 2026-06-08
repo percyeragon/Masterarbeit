@@ -6,9 +6,15 @@ import os
 from retrieval.bm25_retrieval import BM25Retriever
 from retrieval.dense_retrieval import DenseRetriever
 from retrieval.hybrid_retrieval import HybridRetriever
+from retrieval.hybrid_with_kg import HybridWithKG
+
+from error_analysis import analyze_errors
 
 from evaluators import evaluate_model
 from plots import plot_metrics
+from plot_error_analysis import plot_error_analysis
+from query_difficulty import analyze_query_difficulty
+from query_difficulty_plot import plot_query_difficulty
 
 
 # =====================================================
@@ -61,6 +67,7 @@ print("Initializing retrievers...")
 bm25 = BM25Retriever(corpus)
 dense = DenseRetriever(corpus)
 hybrid = HybridRetriever(bm25, dense)
+hybrid_with_kg = HybridWithKG(bm25, dense, corpus)
 
 
 # =====================================================
@@ -78,6 +85,9 @@ def dense_search(query, k=10):
 def hybrid_search(query, k=10):
     return hybrid.search(query, k)
 
+def hybrid_with_kg_search(query, k=10):
+    return hybrid_with_kg.search(query, k)
+
 
 # =====================================================
 # MODELS
@@ -86,7 +96,8 @@ def hybrid_search(query, k=10):
 models = [
     ("BM25", bm25_search),
     ("Dense", dense_search),
-    ("Hybrid", hybrid_search)
+    ("Hybrid", hybrid_search),
+    ("Hybrid+KG", hybrid_with_kg_search)
 ]
 
 
@@ -134,3 +145,38 @@ print(df)
 # =====================================================
 
 plot_metrics(df)
+
+
+
+# =====================================================
+# PLOTS
+# =====================================================
+
+
+models_dict = {
+    "BM25": bm25_search,
+    "Dense": dense_search,
+    "Hybrid": hybrid_search,
+    "Hybrid+KG": hybrid_with_kg_search
+}
+
+error_df, summary = analyze_errors(models_dict, queries, qrels, k=10)
+
+print("\n=== ERROR ANALYSIS SUMMARY ===")
+print(summary)
+
+error_df.to_csv("results/error_analysis.csv", index=False)
+
+plot_error_analysis()
+
+df_difficulty = analyze_query_difficulty(models_dict, queries, qrels, k=10)
+
+df_difficulty.to_csv(
+    "results/query_difficulty.csv",
+    index=False
+)
+
+print("\n=== QUERY DIFFICULTY DISTRIBUTION ===")
+print(df_difficulty["difficulty"].value_counts())
+
+plot_query_difficulty()
