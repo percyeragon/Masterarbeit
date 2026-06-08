@@ -31,9 +31,9 @@ def load_qrels(path):
     return qrels
 
 
-corpus = load_jsonl("data/processed/corpus.jsonl")
-queries = load_jsonl("data/processed/queries.jsonl")
-qrels = load_qrels("data/processed/qrels/test.tsv")
+corpus = load_jsonl("data/processed/jobs_beir_natural/corpus.jsonl")
+queries = load_jsonl("data/processed/jobs_beir_natural/queries.jsonl")
+qrels = load_qrels("data/processed/jobs_beir_natural/qrels/test.tsv")
 
 corpus_ids = list(corpus.keys())
 query_ids = list(queries.keys())
@@ -82,6 +82,29 @@ def dense_search(query, k=10):
     return [corpus_ids[i] for i in idx[0]]
 
 # =========================
+# HYBRID RETRIEVAL
+# =========================
+
+def rrf_fusion(bm25_results, dense_results, k=60, top_k=10):
+    scores = {}
+
+    def add_results(results, weight=1):
+        for rank, doc_id in enumerate(results):
+            scores[doc_id] = scores.get(doc_id, 0) + weight * (1 / (k + rank + 1))
+
+    add_results(bm25_results)
+    add_results(dense_results)
+
+    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    return [doc for doc, _ in ranked[:top_k]]
+
+def hybrid_search(query, k=10):
+    bm25_res = bm25_search(query, k=50)
+    dense_res = dense_search(query, k=50)
+
+    return rrf_fusion(bm25_res, dense_res, k=60, top_k=k)
+
+    # =========================
 # METRICS
 # =========================
 
@@ -140,10 +163,14 @@ bm25_results = evaluate(bm25_search)
 print("\nDense Evaluation...")
 dense_results = evaluate(dense_search)
 
+print("\nHybrid (BM25 + Dense + RRF)...")
+hybrid_results = evaluate(hybrid_search)
+
 # =========================
 # RESULTS
 # =========================
 
-print("\n=== RESULTS ===")
-print("BM25:", bm25_results)
-print("Dense:", dense_results)
+print("\n=== FINAL RESULTS ===")
+print("BM25   :", bm25_results)
+print("Dense  :", dense_results)
+print("Hybrid :", hybrid_results)
