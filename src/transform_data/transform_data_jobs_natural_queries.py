@@ -1,3 +1,4 @@
+```python
 import pandas as pd
 import json
 import random
@@ -195,3 +196,4 @@ print(f"Qrels: {len(df)}")
 
 print("\nDone.")
 print(f"Saved to: {OUTPUT_DIR}")
+```
