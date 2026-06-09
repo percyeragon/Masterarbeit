@@ -10,6 +10,8 @@ from retrieval.hybrid_rrf_kg import HybridRRFKG
 from retrieval.hybrid_rrf_ce import HybridRRFCE
 from retrieval.hybrid_rrf_kg_ce import HybridRRFKGCE
 
+from retrieval.query_expansion import QueryExpander
+
 from evaluators import evaluate_model
 from error_analysis import analyze_errors
 from query_difficulty import analyze_query_difficulty
@@ -17,6 +19,7 @@ from query_difficulty import analyze_query_difficulty
 from plots import plot_metrics
 from plot_error_analysis import plot_error_analysis
 from query_difficulty_plot import plot_query_difficulty
+from evaluation_suite import run_all_figures
 
 
 # =====================================================
@@ -56,9 +59,9 @@ def load_qrels(path):
 # PATHS
 # =====================================================
 
-CORPUS_PATH = "../../data/processed/jobs_beir_natural/corpus.jsonl"
-QUERIES_PATH = "../../data/processed/jobs_beir_natural/queries.jsonl"
-QRELS_PATH = "../../data/processed/jobs_beir_natural/qrels/test.tsv"
+CORPUS_PATH = "../../data/processed/jobs_beir_keyword/corpus.jsonl"
+QUERIES_PATH = "../../data/processed/jobs_beir_keyword/queries.jsonl"
+QRELS_PATH = "../../data/processed/jobs_beir_keyword/qrels/test.tsv"
 
 RESULT_DIR = Path("results")
 PLOT_DIR = RESULT_DIR / "plots"
@@ -87,6 +90,11 @@ print("Initializing retrievers...")
 bm25 = BM25Retriever(corpus)
 dense = DenseRetriever(corpus)
 
+query_expander = QueryExpander(
+    bm25=bm25,
+    corpus=corpus,
+    doc_ids=bm25.doc_ids
+)
 hybrid_rrf = HybridRRF(
     bm25=bm25,
     dense=dense
@@ -138,6 +146,17 @@ def hybrid_rrf_ce_search(query, k=10):
 def hybrid_rrf_kg_ce_search(query, k=10):
     return hybrid_rrf_kg_ce.search(query, k)
 
+def bm25_search_qe(query, k=10):
+    expanded_query = query_expander.expand(query)
+    return bm25.search(expanded_query, k)
+
+def dense_search_qe(query, k=10):
+    expanded_query = query_expander.expand(query)
+    return dense.search(expanded_query, k)
+
+def hybrid_rrf_search_qe(query, k=10):
+    expanded_query = query_expander.expand(query)
+    return hybrid_rrf.search(expanded_query, k)
 
 # =====================================================
 # MODELS
@@ -145,11 +164,22 @@ def hybrid_rrf_kg_ce_search(query, k=10):
 
 models = [
     ("BM25", bm25_search),
+    ("BM25+QE", bm25_search_qe),
+
     ("Dense", dense_search),
+    ("Dense+QE", dense_search_qe),
+
     ("Hybrid-RRF", hybrid_rrf_search),
+    ("Hybrid-RRF+QE", hybrid_rrf_search_qe),
+
     ("Hybrid-RRF+KG", hybrid_rrf_kg_search),
+    ("Hybrid-RRF+KG+QE", lambda q, k=10: hybrid_rrf_kg_search(query_expander.expand(q), k)),
+
     ("Hybrid-RRF+CE", hybrid_rrf_ce_search),
+    ("Hybrid-RRF+CE+QE", lambda q, k=10: hybrid_rrf_ce_search(query_expander.expand(q), k)),
+
     ("Hybrid-RRF+KG+CE", hybrid_rrf_kg_ce_search),
+    ("Hybrid-RRF+KG+CE+QE", lambda q, k=10: hybrid_rrf_kg_ce_search(query_expander.expand(q), k)),
 ]
 
 
@@ -268,13 +298,6 @@ print(ablation_df)
 
 
 # =====================================================
-# METRIC PLOTS
-# =====================================================
-
-plot_metrics(df)
-
-
-# =====================================================
 # ERROR ANALYSIS
 # =====================================================
 
@@ -301,8 +324,6 @@ error_df.to_csv(
 
 print("\n=== ERROR ANALYSIS SUMMARY ===")
 print(summary)
-
-plot_error_analysis()
 
 
 # =====================================================
@@ -369,5 +390,25 @@ try:
 except Exception:
     pass
 
+# =====================================================
+# PLOTS
+# =====================================================
+
+run_all_figures(
+    results_df=df,
+    ablation_df=ablation_df,
+    difficulty_df=difficulty_df,
+    error_df=error_df
+)
+
+plot_error_analysis(
+    csv_path=str(RESULT_DIR / "error_analysis.csv"),
+    save_path=str(PLOT_DIR / "error_analysis.png")
+)
+
+plot_query_difficulty(
+    csv_path=str(RESULT_DIR / "query_difficulty.csv"),
+    save_path=str(PLOT_DIR / "query_difficulty.png")
+)
 
 print("\nFinished.")

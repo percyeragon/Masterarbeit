@@ -10,14 +10,15 @@ class BM25Retriever:
         self.texts = [corpus[cid]["text"] for cid in self.doc_ids]
 
         tokenized = [t.lower().split() for t in self.texts]
-
         self.bm25 = BM25Okapi(tokenized)
+
+    def get_scores(self, query):
+        tokenized_query = query.lower().split()
+        return self.bm25.get_scores(tokenized_query)
 
     def search(self, query, k=10):
 
-        tokenized_query = query.lower().split()
-
-        scores = self.bm25.get_scores(tokenized_query)
+        scores = self.get_scores(query)
 
         top_k_idx = np.argsort(scores)[::-1][:k]
 

@@ -6,7 +6,7 @@ from pathlib import Path
 # =========================
 # CONFIG
 # =========================
-CSV_PATH = "data/raw/data_jobs_1000.csv"
+CSV_PATH = "../../data/raw/data_jobs_100.csv"
 OUTPUT_DIR = Path("data/processed/jobs_beir_keyword")
 
 OUTPUT_CORPUS = OUTPUT_DIR / "corpus.jsonl"
