@@ -8,7 +8,7 @@ from pathlib import Path
 # CONFIG
 # =====================================================
 
-CSV_PATH = "../../data/raw/data_jobs_1000.csv"
+CSV_PATH = "../../data/raw/data_jobs_100.csv"
 
 OUTPUT_DIR = Path("../../data/processed/jobs_beir_natural")
 
@@ -139,6 +139,7 @@ def format_skills(skills):
     return ", ".join(skills[:-1]) + " und " + skills[-1]
 
 
+
 def build_query(row):
 
     role = str(row.get("job_title_short", "")).strip()
@@ -164,6 +165,12 @@ def build_query(row):
 
     return query
 
+def normalize_skill(s):
+    return s.strip().lower()
+
+df["skills_list"] = df["skills_list"].apply(
+    lambda skills: list(set(normalize_skill(s) for s in skills))
+)
 
 # =====================================================
 # QUERY + QRELS

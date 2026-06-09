@@ -2,11 +2,19 @@ import pandas as pd
 from collections import defaultdict
 
 
-def analyze_errors(models, queries, qrels, k=10):
+def analyze_errors(models, queries, qrels, k=10, winner_priority=None):
     """
     models: dict
-        {"BM25": fn, "Dense": fn, "Hybrid": fn, "Hybrid+KG": fn}
+        {"BM25": fn, "Dense": fn, "HybridSparse": fn, "HybridDense": fn, ...}
+
+    winner_priority: list
+        Reihenfolge der Gewinner-Priorität, z.B.
+        ["HybridKG", "Hybrid", "Dense", "BM25"]
     """
+
+    if winner_priority is None:
+        # Fallback: einfach Einfügereihenfolge der models (Python 3.7+ stabil)
+        winner_priority = list(models.keys())
 
     results = []
     model_wins = defaultdict(int)
@@ -29,26 +37,20 @@ def analyze_errors(models, queries, qrels, k=10):
         for name, fn in models.items():
 
             retrieved = fn(query_text, k)
-
             hit = any(doc in relevant for doc in retrieved)
 
             hits[name] = hit
-
             row[f"{name}_hit"] = int(hit)
 
         # =========================
-        # WINNER LOGIC
+        # WINNER LOGIC (GENERALIZED)
         # =========================
-        if hits["Hybrid"]:
-            winner = "Hybrid"
-        elif hits["Dense"]:
-            winner = "Dense"
-        elif hits["BM25"]:
-            winner = "BM25"
-        elif hits.get("Hybrid+KG"):
-            winner = "Hybrid+KG"
-        else:
-            winner = "None"
+        winner = "None"
+
+        for model_name in winner_priority:
+            if hits.get(model_name, False):
+                winner = model_name
+                break
 
         row["winner"] = winner
         model_wins[winner] += 1
@@ -57,13 +59,11 @@ def analyze_errors(models, queries, qrels, k=10):
 
     df = pd.DataFrame(results)
 
-    summary = {
-        "BM25_wins": model_wins["BM25"],
-        "Dense_wins": model_wins["Dense"],
-        "Hybrid_wins": model_wins["Hybrid"],
-        "Hybrid+KG_wins": model_wins["Hybrid+KG"],
-        "No_model_found": model_wins["None"],
-        "Total_queries": len(queries)
-    }
+    # =========================
+    # SUMMARY (DYNAMIC)
+    # =========================
+    summary = {f"{name}_wins": model_wins[name] for name in models.keys()}
+    summary["No_model_found"] = model_wins["None"]
+    summary["Total_queries"] = len(queries)
 
     return df, summary

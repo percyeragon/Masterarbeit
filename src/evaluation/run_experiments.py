@@ -1,19 +1,21 @@
 import json
 import pandas as pd
 from pathlib import Path
-import os
 
 from retrieval.bm25_retrieval import BM25Retriever
 from retrieval.dense_retrieval import DenseRetriever
-from retrieval.hybrid_retrieval import HybridRetriever
-from retrieval.hybrid_with_kg import HybridWithKG
 
-from error_analysis import analyze_errors
+from retrieval.hybrid_rrf import HybridRRF
+from retrieval.hybrid_rrf_kg import HybridRRFKG
+from retrieval.hybrid_rrf_ce import HybridRRFCE
+from retrieval.hybrid_rrf_kg_ce import HybridRRFKGCE
 
 from evaluators import evaluate_model
+from error_analysis import analyze_errors
+from query_difficulty import analyze_query_difficulty
+
 from plots import plot_metrics
 from plot_error_analysis import plot_error_analysis
-from query_difficulty import analyze_query_difficulty
 from query_difficulty_plot import plot_query_difficulty
 
 
@@ -23,28 +25,41 @@ from query_difficulty_plot import plot_query_difficulty
 
 def load_jsonl(path):
     data = {}
+
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             item = json.loads(line)
             data[item["_id"]] = item
+
     return data
 
 
 def load_qrels(path):
+
     qrels = {}
+
     with open(path, "r", encoding="utf-8") as f:
-        next(f)  # skip header
+
+        next(f)
+
         for line in f:
+
             qid, docid, _ = line.strip().split("\t")
+
             qrels.setdefault(qid, {})
             qrels[qid][docid] = 1
+
     return qrels
 
 
-# Pfade anpassen falls nötig
+# =====================================================
+# PATHS
+# =====================================================
+
 CORPUS_PATH = "../../data/processed/jobs_beir_natural/corpus.jsonl"
 QUERIES_PATH = "../../data/processed/jobs_beir_natural/queries.jsonl"
 QRELS_PATH = "../../data/processed/jobs_beir_natural/qrels/test.tsv"
+
 RESULT_DIR = Path("results")
 PLOT_DIR = RESULT_DIR / "plots"
 
@@ -52,26 +67,52 @@ RESULT_DIR.mkdir(parents=True, exist_ok=True)
 PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 
+# =====================================================
+# LOAD DATA
+# =====================================================
+
 print("Loading data...")
+
 corpus = load_jsonl(CORPUS_PATH)
 queries = load_jsonl(QUERIES_PATH)
 qrels = load_qrels(QRELS_PATH)
 
 
 # =====================================================
-# INIT RETRIEVERS
+# INITIALIZE RETRIEVERS
 # =====================================================
 
 print("Initializing retrievers...")
 
 bm25 = BM25Retriever(corpus)
 dense = DenseRetriever(corpus)
-hybrid = HybridRetriever(bm25, dense)
-hybrid_with_kg = HybridWithKG(bm25, dense, corpus)
+
+hybrid_rrf = HybridRRF(
+    bm25=bm25,
+    dense=dense
+)
+
+hybrid_rrf_kg = HybridRRFKG(
+    bm25=bm25,
+    dense=dense,
+    corpus=corpus
+)
+
+hybrid_rrf_ce = HybridRRFCE(
+    bm25=bm25,
+    dense=dense,
+    corpus=corpus
+)
+
+hybrid_rrf_kg_ce = HybridRRFKGCE(
+    bm25=bm25,
+    dense=dense,
+    corpus=corpus
+)
 
 
 # =====================================================
-# WRAPPERS (einheitliche API für evaluator)
+# SEARCH WRAPPERS
 # =====================================================
 
 def bm25_search(query, k=10):
@@ -82,11 +123,20 @@ def dense_search(query, k=10):
     return dense.search(query, k)
 
 
-def hybrid_search(query, k=10):
-    return hybrid.search(query, k)
+def hybrid_rrf_search(query, k=10):
+    return hybrid_rrf.search(query, k)
 
-def hybrid_with_kg_search(query, k=10):
-    return hybrid_with_kg.search(query, k)
+
+def hybrid_rrf_kg_search(query, k=10):
+    return hybrid_rrf_kg.search(query, k)
+
+
+def hybrid_rrf_ce_search(query, k=10):
+    return hybrid_rrf_ce.search(query, k)
+
+
+def hybrid_rrf_kg_ce_search(query, k=10):
+    return hybrid_rrf_kg_ce.search(query, k)
 
 
 # =====================================================
@@ -96,87 +146,228 @@ def hybrid_with_kg_search(query, k=10):
 models = [
     ("BM25", bm25_search),
     ("Dense", dense_search),
-    ("Hybrid", hybrid_search),
-    ("Hybrid+KG", hybrid_with_kg_search)
+    ("Hybrid-RRF", hybrid_rrf_search),
+    ("Hybrid-RRF+KG", hybrid_rrf_kg_search),
+    ("Hybrid-RRF+CE", hybrid_rrf_ce_search),
+    ("Hybrid-RRF+KG+CE", hybrid_rrf_kg_ce_search),
 ]
 
 
 # =====================================================
-# RUN EXPERIMENTS
+# RUN EVALUATION
 # =====================================================
 
 results = []
 
 print("\nRunning evaluations...\n")
 
-for name, fn in models:
+for model_name, search_fn in models:
+
+    print(f"Evaluating {model_name} ...")
 
     metrics, per_query = evaluate_model(
-        fn,
+        search_fn,
         queries,
         qrels,
         k=10
     )
 
     results.append({
-        "model": name,
+        "model": model_name,
         **metrics
     })
 
-    # optional: per-query results speichern
-    with open(RESULT_DIR / f"results_{name.lower()}_per_query.json", "w", encoding="utf-8") as f:
-        json.dump(per_query, f, indent=2)
+    filename = (
+        f"results_{model_name.lower()}"
+        .replace("+", "_")
+        .replace("-", "_")
+        + "_per_query.json"
+    )
+
+    with open(
+        RESULT_DIR / filename,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            per_query,
+            f,
+            indent=2,
+            ensure_ascii=False
+        )
 
 
 # =====================================================
-# SAVE SUMMARY
+# RESULTS TABLE
 # =====================================================
 
 df = pd.DataFrame(results)
 
-df.to_csv(RESULT_DIR / "results_summary.csv", index=False)
+df.to_csv(
+    RESULT_DIR / "results_summary.csv",
+    index=False
+)
 
 print("\n=== FINAL RESULTS ===")
 print(df)
 
+print("\n=== SORTED BY nDCG@10 ===")
+print(
+    df.sort_values(
+        by="nDCG@10",
+        ascending=False
+    )
+)
+
 
 # =====================================================
-# PLOTS
+# ABLATION ANALYSIS
+# =====================================================
+
+baseline = df[df["model"] == "Dense"].iloc[0]
+
+ablation_rows = []
+
+for _, row in df.iterrows():
+
+    ablation_rows.append({
+        "model": row["model"],
+
+        "Recall@10":
+            row["Recall@10"],
+
+        "Recall Gain":
+            row["Recall@10"] -
+            baseline["Recall@10"],
+
+        "MRR@10":
+            row["MRR@10"],
+
+        "MRR Gain":
+            row["MRR@10"] -
+            baseline["MRR@10"],
+
+        "nDCG@10":
+            row["nDCG@10"],
+
+        "nDCG Gain":
+            row["nDCG@10"] -
+            baseline["nDCG@10"]
+    })
+
+ablation_df = pd.DataFrame(ablation_rows)
+
+ablation_df.to_csv(
+    RESULT_DIR / "ablation_study.csv",
+    index=False
+)
+
+print("\n=== ABLATION STUDY ===")
+print(ablation_df)
+
+
+# =====================================================
+# METRIC PLOTS
 # =====================================================
 
 plot_metrics(df)
 
 
-
 # =====================================================
-# PLOTS
+# ERROR ANALYSIS
 # =====================================================
-
 
 models_dict = {
     "BM25": bm25_search,
     "Dense": dense_search,
-    "Hybrid": hybrid_search,
-    "Hybrid+KG": hybrid_with_kg_search
+    "Hybrid-RRF": hybrid_rrf_search,
+    "Hybrid-RRF+KG": hybrid_rrf_kg_search,
+    "Hybrid-RRF+CE": hybrid_rrf_ce_search,
+    "Hybrid-RRF+KG+CE": hybrid_rrf_kg_ce_search
 }
 
-error_df, summary = analyze_errors(models_dict, queries, qrels, k=10)
+error_df, summary = analyze_errors(
+    models_dict,
+    queries,
+    qrels,
+    k=10
+)
+
+error_df.to_csv(
+    RESULT_DIR / "error_analysis.csv",
+    index=False
+)
 
 print("\n=== ERROR ANALYSIS SUMMARY ===")
 print(summary)
 
-error_df.to_csv("results/error_analysis.csv", index=False)
-
 plot_error_analysis()
 
-df_difficulty = analyze_query_difficulty(models_dict, queries, qrels, k=10)
 
-df_difficulty.to_csv(
-    "results/query_difficulty.csv",
+# =====================================================
+# QUERY DIFFICULTY ANALYSIS
+# =====================================================
+
+difficulty_df = analyze_query_difficulty(
+    models_dict,
+    queries,
+    qrels,
+    k=10
+)
+
+difficulty_df.to_csv(
+    RESULT_DIR / "query_difficulty.csv",
     index=False
 )
 
 print("\n=== QUERY DIFFICULTY DISTRIBUTION ===")
-print(df_difficulty["difficulty"].value_counts())
+print(
+    difficulty_df["difficulty_score"].value_counts()
+)
 
 plot_query_difficulty()
+
+
+# =====================================================
+# COMPONENT CONTRIBUTION
+# =====================================================
+
+print("\n=== COMPONENT CONTRIBUTIONS ===")
+
+try:
+
+    rrf_gain = (
+        ablation_df.loc[
+            ablation_df["model"] == "Hybrid-RRF",
+            "nDCG Gain"
+        ].values[0]
+    )
+
+    kg_gain = (
+        ablation_df.loc[
+            ablation_df["model"] == "Hybrid-RRF+KG",
+            "nDCG Gain"
+        ].values[0]
+        -
+        rrf_gain
+    )
+
+    ce_gain = (
+        ablation_df.loc[
+            ablation_df["model"] == "Hybrid-RRF+CE",
+            "nDCG Gain"
+        ].values[0]
+        -
+        rrf_gain
+    )
+
+    print(f"Fusion Gain: {rrf_gain:.4f}")
+    print(f"KG Gain: {kg_gain:.4f}")
+    print(f"CE Gain: {ce_gain:.4f}")
+
+except Exception:
+    pass
+
+
+print("\nFinished.")

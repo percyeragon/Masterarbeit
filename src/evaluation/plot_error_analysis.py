@@ -4,44 +4,60 @@ import numpy as np
 import os
 
 
-def plot_error_analysis(csv_path="results/error_analysis.csv",
-                        save_path="results/plots/error_analysis.png"):
-
+def plot_error_analysis(
+    csv_path="results/error_analysis.csv",
+    save_path="results/plots/error_analysis.png"
+):
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
     df = pd.read_csv(csv_path)
 
     # =========================
-    # AGGREGATION
+    # MODEL COLUMNS DYNAMICALLY DETECTED
     # =========================
-    models = ["BM25_hit", "Dense_hit", "Hybrid_hit", "Hybrid+KG_hit"]
+    model_cols = [c for c in df.columns if c.endswith("_hit")]
 
-    scores = [
-        df["BM25_hit"].mean(),
-        df["Dense_hit"].mean(),
-        df["Hybrid_hit"].mean(),
-        df["Hybrid+KG_hit"].mean()
-    ]
+    if not model_cols:
+        raise ValueError("No *_hit columns found in CSV")
+
+    model_names = [c.replace("_hit", "") for c in model_cols]
+    scores = [df[c].mean() for c in model_cols]
 
     # =========================
-    # PLOT SETUP
+    # SORT (optional but useful)
     # =========================
-    x = np.arange(len(models))
-    width = 0.6
+    sorted_pairs = sorted(zip(model_names, scores), key=lambda x: x[1], reverse=True)
+    model_names, scores = zip(*sorted_pairs)
 
-    plt.figure(figsize=(7, 5))
+    # =========================
+    # PLOT
+    # =========================
+    plt.figure(figsize=(8, 5))
 
-    plt.bar(models, scores)
+    bars = plt.bar(model_names, scores)
 
-    plt.ylim(0, 1)
-
-    plt.ylabel("Hit Rate (Recall@10 proxy)")
+    plt.ylim(0, 1.05)
+    plt.ylabel("Hit Rate (Hit@10 / Recall proxy)")
     plt.title("Error Analysis: Model Success Rate per Query")
+
+    # =========================
+    # VALUE LABELS ON TOP
+    # =========================
+    for bar, score in zip(bars, scores):
+        plt.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 0.01,
+            f"{score:.2f}",
+            ha="center",
+            va="bottom"
+        )
+
+    plt.xticks(rotation=20)
+    plt.tight_layout()
 
     # =========================
     # SAVE
     # =========================
-    plt.tight_layout()
     plt.savefig(save_path, dpi=300)
     plt.close()
 
