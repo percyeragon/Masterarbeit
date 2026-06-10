@@ -82,7 +82,5 @@ endif
 # =====================================================
 
 clean:
-	rm -rf src/evaluation/results/*
-	rm -rf src/evaluation/results/**/*.csv
-	rm -rf src/evaluation/results/**/*.json
-	rm -rf src/evaluation/results/**/*.png
+	rm -rf src/evaluation/results
+	rm -rf results

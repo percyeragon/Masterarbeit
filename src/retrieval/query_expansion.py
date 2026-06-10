@@ -1,6 +1,7 @@
 from collections import Counter, defaultdict
 import math
 import re
+import numpy as np
 
 
 class QueryExpander:
@@ -17,7 +18,8 @@ class QueryExpander:
         "machine", "learning", "ml",
         "analytics", "warehouse",
         "postgresql", "mysql", "mongodb",
-        "kafka", "flink"
+        "kafka", "flink",
+        "bigquery", "dataproc", "delta", "lakehouse"
     }
 
     STOPWORDS = {
@@ -25,8 +27,6 @@ class QueryExpander:
         "from", "are", "was", "were", "been", "being",
         "into", "your", "you", "can", "will", "not",
         "but", "they", "them",
-
-        # deutsche Stellenanzeigen
         "der", "die", "das", "ein", "eine",
         "einen", "einem", "einer",
         "und", "oder", "mit", "für",
@@ -36,14 +36,9 @@ class QueryExpander:
         "m/w/d", "wmd"
     }
 
-    def __init__(
-        self,
-        bm25,
-        corpus,
-        doc_ids,
-        top_k_docs=5,
-        top_k_terms=5
-    ):
+    def __init__(self, bm25, corpus, doc_ids,
+                 top_k_docs=10,
+                 top_k_terms=7):
 
         self.bm25 = bm25
         self.corpus = corpus
@@ -58,7 +53,6 @@ class QueryExpander:
     # --------------------------------------------------
 
     def _tokenize(self, text):
-
         return re.findall(
             r"\b[a-zA-Z0-9\+\#\.\-]{2,}\b",
             text.lower()
@@ -67,17 +61,10 @@ class QueryExpander:
     # --------------------------------------------------
 
     def _compute_doc_freq(self):
-
         df = defaultdict(int)
 
         for doc_id in self.doc_ids:
-
-            text = self.corpus[doc_id]["text"]
-
-            tokens = set(
-                self._tokenize(text)
-            )
-
+            tokens = set(self._tokenize(self.corpus[doc_id]["text"]))
             for token in tokens:
                 df[token] += 1
 
@@ -86,22 +73,19 @@ class QueryExpander:
     # --------------------------------------------------
 
     def _idf(self, term):
-
         df = self.doc_freq.get(term, 0)
-
-        return math.log(
-            (self.num_docs + 1) / (df + 1)
-        ) + 1
+        return math.log((self.num_docs + 1) / (df + 1)) + 1
 
     # --------------------------------------------------
 
     def expand(self, query):
 
-        query_terms = set(
-            self._tokenize(query)
-        )
+        query_terms = set(self._tokenize(query))
 
         scores = self.bm25.get_scores(query)
+
+        # normalize BM25 scores
+        max_score = np.max(scores) if scores is not None and len(scores) > 0 else 1.0
 
         top_idx = sorted(
             range(len(scores)),
@@ -113,14 +97,13 @@ class QueryExpander:
 
         for idx in top_idx:
 
-            doc_score = scores[idx]
+            raw_score = scores[idx]
+            doc_score = math.log1p(raw_score) / math.log1p(max_score + 1e-6)
 
             doc_id = self.doc_ids[idx]
-
             text = self.corpus[doc_id]["text"]
 
             tokens = self._tokenize(text)
-
             counts = Counter(tokens)
 
             for term, tf in counts.items():
@@ -131,16 +114,18 @@ class QueryExpander:
                 if term in query_terms:
                     continue
 
-                # nur technische Begriffe zulassen
                 if term not in self.TECH_TERMS:
                     continue
 
+                # TF dampening
+                tf_weight = 1 + math.log(tf)
+
                 idf = self._idf(term)
 
-                term_weights[term] += (
-                    doc_score * tf * idf
-                )
+                # Rocchio-style weighting
+                term_weights[term] += doc_score * tf_weight * idf
 
+        # ranking
         ranked_terms = sorted(
             term_weights.items(),
             key=lambda x: x[1],
@@ -148,17 +133,10 @@ class QueryExpander:
         )
 
         expansion_terms = [
-            term
-            for term, _ in ranked_terms[:self.top_k_terms]
+            term for term, _ in ranked_terms[:self.top_k_terms]
         ]
 
         if not expansion_terms:
             return query
 
-        expanded_query = (
-            query
-            + " "
-            + " ".join(expansion_terms)
-        )
-
-        return expanded_query
+        return query + " " + " ".join(expansion_terms)
