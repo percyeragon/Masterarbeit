@@ -3,6 +3,8 @@ import json
 import random
 from pathlib import Path
 import argparse
+import ast
+
 
 # =========================
 # CLI CONFIG
@@ -53,8 +55,19 @@ df["job_skills"] = df["job_skills"].fillna("")
 def parse_skills(x):
     if isinstance(x, list):
         return x
+
     if isinstance(x, str):
-        return [s.strip() for s in x.split(",") if s.strip()]
+        try:
+            # versucht Python-List literal zu parsen
+            parsed = ast.literal_eval(x)
+            if isinstance(parsed, list):
+                return [str(s).strip() for s in parsed]
+        except:
+            pass
+
+        # fallback: CSV split
+        return [s.strip().strip("'\"") for s in x.split(",") if s.strip()]
+
     return []
 
 df["skills_list"] = df["job_skills"].apply(parse_skills)
@@ -92,9 +105,9 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
         f.write(json.dumps({
             "_id": doc_id,
             "title": doc["title"],
-            "text": doc["text"]
+            "text": doc["text"],
+            "skills_list": doc["skills_list"]   # 👈 ADD THIS
         }) + "\n")
-
 print(f"Corpus saved: {len(corpus)} docs")
 
 # =========================
