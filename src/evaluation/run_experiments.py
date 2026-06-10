@@ -2,25 +2,23 @@ import json
 import pandas as pd
 from pathlib import Path
 
-from retrieval.bm25_retrieval import BM25Retriever
-from retrieval.dense_retrieval import DenseRetriever
+from src.retrieval.bm25_retrieval import BM25Retriever
+from src.retrieval.dense_retrieval import DenseRetriever
 
-from retrieval.hybrid_rrf import HybridRRF
-from retrieval.hybrid_rrf_kg import HybridRRFKG
-from retrieval.hybrid_rrf_ce import HybridRRFCE
-from retrieval.hybrid_rrf_kg_ce import HybridRRFKGCE
+from src.retrieval.hybrid_rrf import HybridRRF
+from src.retrieval.hybrid_rrf_kg import HybridRRFKG
+from src.retrieval.hybrid_rrf_ce import HybridRRFCE
+from src.retrieval.hybrid_rrf_kg_ce import HybridRRFKGCE
 
-from retrieval.query_expansion import QueryExpander
+from src.retrieval.query_expansion import QueryExpander
 
-from evaluators import evaluate_model
-from error_analysis import analyze_errors
-from query_difficulty import analyze_query_difficulty
+from src.evaluation.evaluators import evaluate_model
+from src.evaluation.error_analysis import analyze_errors
+from src.evaluation.query_difficulty import analyze_query_difficulty
 
-from plots import plot_metrics
-from plot_error_analysis import plot_error_analysis
-from query_difficulty_plot import plot_query_difficulty
-from evaluation_suite import run_all_figures
-import argparse
+from src.evaluation.plot_error_analysis import plot_error_analysis
+from src.evaluation.query_difficulty_plot import plot_query_difficulty
+from src.evaluation.evaluation_suite import run_all_figures
 
 import argparse
 from pathlib import Path

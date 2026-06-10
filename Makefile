@@ -7,11 +7,11 @@ PYTHON := .env/bin/python
 DATA_DIR := data/processed
 
 # Transform scripts
-TRANSFORM_NATURAL := src/transform_data/transform_data_jobs_natural_queries.py
-TRANSFORM_KEYWORD := src/transform_data/transform_data_jobs_keyword_queries.py
+TRANSFORM_NATURAL := src.transform_data.transform_data_jobs_natural_queries
+TRANSFORM_KEYWORD := src.transform_data.transform_data_jobs_keyword_queries
 
 # Evaluation script
-RUN_SCRIPT := src/evaluation/run_experiments.py
+RUN_SCRIPT := src.evaluation.run_experiments
 
 # Default dataset sizes
 SIZE ?= full
@@ -47,13 +47,13 @@ DATA_RAW := data/raw/data_jobs.csv
 DATA_DIR := data/processed
 
 transform-natural:
-	$(PYTHON) $(TRANSFORM_NATURAL) \
+	$(PYTHON) -m $(TRANSFORM_NATURAL) \
 		--input $(DATA_RAW) \
 		--output $(DATA_DIR)/jobs_beir_natural \
 		--size $(SIZE)
 
 transform-keyword:
-	$(PYTHON) $(TRANSFORM_KEYWORD) \
+	$(PYTHON) -m $(TRANSFORM_KEYWORD) \
 		--input $(DATA_RAW) \
 		--output $(DATA_DIR)/jobs_beir_keyword \
 		--size $(SIZE)
@@ -65,7 +65,7 @@ natural:
 ifndef SIZE
 	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
 endif
-	$(PYTHON) $(RUN_SCRIPT) \
+	$(PYTHON) -m $(RUN_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_beir_natural \
 		--tag natural_$(SIZE)
 
@@ -73,7 +73,7 @@ keyword:
 ifndef SIZE
 	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
 endif
-	$(PYTHON) $(RUN_SCRIPT) \
+	$(PYTHON) -m $(RUN_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_beir_keyword \
 		--tag keyword_$(SIZE)
 

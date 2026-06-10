@@ -1,4 +1,4 @@
-from retrieval.semantic_skill_kg import SemanticSkillKG
+from src.retrieval.semantic_skill_kg import SemanticSkillKG
 
 
 class KGReranker:

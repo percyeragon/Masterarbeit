@@ -1,5 +1,5 @@
-from retrieval.hybrid_rrf import HybridRRF
-from retrieval.cross_encoder_reranker import CrossEncoderReranker
+from src.retrieval.hybrid_rrf import HybridRRF
+from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 
 
 class HybridRRFCE:

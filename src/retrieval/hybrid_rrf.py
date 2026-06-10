@@ -1,4 +1,4 @@
-from retrieval.rrf_fusion import RRFFusion
+from src.retrieval.rrf_fusion import RRFFusion
 
 
 class HybridRRF:

@@ -1,6 +1,6 @@
-from retrieval.hybrid_rrf import HybridRRF
-from retrieval.kg_reranker import KGReranker
-from retrieval.cross_encoder_reranker import CrossEncoderReranker
+from src.retrieval.hybrid_rrf import HybridRRF
+from src.retrieval.kg_reranker import KGReranker
+from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 
 
 class HybridRRFKGCE:

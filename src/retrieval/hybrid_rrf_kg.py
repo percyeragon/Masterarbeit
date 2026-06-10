@@ -1,5 +1,5 @@
-from retrieval.hybrid_rrf import HybridRRF
-from retrieval.kg_reranker import KGReranker
+from src.retrieval.hybrid_rrf import HybridRRF
+from src.retrieval.kg_reranker import KGReranker
 
 
 class HybridRRFKG:
