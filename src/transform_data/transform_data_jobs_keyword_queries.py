@@ -2,12 +2,24 @@ import pandas as pd
 import json
 import random
 from pathlib import Path
+import argparse
 
 # =========================
-# CONFIG
+# CLI CONFIG
 # =========================
-CSV_PATH = "../../data/raw/data_jobs_100.csv"
-OUTPUT_DIR = Path("data/processed/jobs_beir_keyword")
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument("--input", required=True, help="Path to raw CSV")
+parser.add_argument("--output", required=True, help="Output dataset dir")
+parser.add_argument("--size", default=None, help="Limit dataset size (int or 'full')")
+
+args = parser.parse_args()
+
+CSV_PATH = args.input
+OUTPUT_DIR = Path(args.output)
+
+SIZE = args.size
 
 OUTPUT_CORPUS = OUTPUT_DIR / "corpus.jsonl"
 OUTPUT_QUERIES = OUTPUT_DIR / "queries.jsonl"
@@ -21,9 +33,21 @@ random.seed(42)
 # =========================
 # LOAD DATA
 # =========================
+
 df = pd.read_csv(CSV_PATH)
 
-# fill missing skills safely
+# =========================
+# SIZE CONTROL (IMPORTANT)
+# =========================
+
+if SIZE and SIZE != "full":
+    SIZE = int(SIZE)
+    df = df.sample(n=SIZE, random_state=42).reset_index(drop=True)
+
+# =========================
+# PREPROCESS SKILLS
+# =========================
+
 df["job_skills"] = df["job_skills"].fillna("")
 
 def parse_skills(x):
@@ -35,9 +59,13 @@ def parse_skills(x):
 
 df["skills_list"] = df["job_skills"].apply(parse_skills)
 
+# reset index after sampling (IMPORTANT for stable IDs)
+df = df.reset_index(drop=True)
+
 # =========================
-# 1. CORPUS (BEIR format)
+# 1. CORPUS
 # =========================
+
 corpus = {}
 
 for idx, row in df.iterrows():
@@ -55,7 +83,8 @@ Schedule: {row.get('job_schedule_type', '')}
 
     corpus[doc_id] = {
         "title": row.get("job_title_short", ""),
-        "text": text
+        "text": text,
+        "skills_list": row.get("skills_list", [])
     }
 
 with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
@@ -71,6 +100,7 @@ print(f"Corpus saved: {len(corpus)} docs")
 # =========================
 # 2. QUERY GENERATION
 # =========================
+
 queries = {}
 qrels = []
 
@@ -82,7 +112,6 @@ def build_query(row):
         skills = random.sample(skills, 3)
 
     skill_part = " ".join(skills)
-
     remote = "remote" if row.get("job_work_from_home", False) else ""
 
     parts = [title, skill_part, remote]
@@ -94,13 +123,13 @@ for idx, row in df.iterrows():
 
     query_text = build_query(row)
 
-    # store query
     queries[query_id] = query_text
-
-    # relevance judgment (ground truth)
     qrels.append((query_id, doc_id, 1))
 
-# save queries
+# =========================
+# SAVE QUERIES
+# =========================
+
 with open(OUTPUT_QUERIES, "w", encoding="utf-8") as f:
     for qid, text in queries.items():
         f.write(json.dumps({
@@ -108,7 +137,10 @@ with open(OUTPUT_QUERIES, "w", encoding="utf-8") as f:
             "text": text
         }) + "\n")
 
-# save qrels (BEIR format TSV)
+# =========================
+# SAVE QRELS
+# =========================
+
 with open(OUTPUT_QRELS, "w", encoding="utf-8") as f:
     f.write("query-id\tcorpus-id\tscore\n")
     for qid, doc_id, score in qrels:

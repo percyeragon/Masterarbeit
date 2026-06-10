@@ -3,14 +3,23 @@ import json
 import random
 import ast
 from pathlib import Path
+import argparse
 
-# =====================================================
-# CONFIG
-# =====================================================
+# =========================
+# CLI CONFIG
+# =========================
 
-CSV_PATH = "../../data/raw/data_jobs_100.csv"
+parser = argparse.ArgumentParser()
 
-OUTPUT_DIR = Path("../../data/processed/jobs_beir_natural")
+parser.add_argument("--input", required=True)
+parser.add_argument("--output", required=True)
+parser.add_argument("--size", default=None)
+
+args = parser.parse_args()
+
+CSV_PATH = args.input
+OUTPUT_DIR = Path(args.output)
+SIZE = args.size
 
 OUTPUT_CORPUS = OUTPUT_DIR / "corpus.jsonl"
 OUTPUT_QUERIES = OUTPUT_DIR / "queries.jsonl"
@@ -21,18 +30,25 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 random.seed(42)
 
-# =====================================================
-# LOAD CSV
-# =====================================================
+# =========================
+# LOAD DATA (ONLY ONCE)
+# =========================
 
 df = pd.read_csv(CSV_PATH)
 
-df["job_skills"] = df["job_skills"].fillna("")
+# =========================
+# SIZE CONTROL
+# =========================
 
+if SIZE and SIZE != "full":
+    df = df.sample(n=int(SIZE), random_state=42).reset_index(drop=True)
 
-# =====================================================
-# HELPERS
-# =====================================================
+# reset index AFTER sampling (important for stable IDs)
+df = df.reset_index(drop=True)
+
+# =========================
+# SKILL PARSING
+# =========================
 
 def parse_skills(x):
     if pd.isna(x):
@@ -50,34 +66,32 @@ def parse_skills(x):
             pass
 
         return [
-            s.replace("[", "")
-             .replace("]", "")
-             .replace("'", "")
-             .replace('"', "")
-             .strip()
+            s.strip().replace("[", "").replace("]", "").replace("'", "").replace('"', "")
             for s in x.split(",")
             if s.strip()
         ]
 
     return []
 
+df["skills_list"] = df["job_skills"].fillna("").apply(parse_skills)
 
-df["skills_list"] = df["job_skills"].apply(parse_skills)
+# normalize skills ONCE
+df["skills_list"] = df["skills_list"].apply(
+    lambda skills: list({s.strip().lower() for s in skills})
+)
 
-# =====================================================
-# CORPUS GENERATION
-# =====================================================
+# =========================
+# CORPUS
+# =========================
 
 print("Generating corpus...")
 
 with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
-
     for idx, row in df.iterrows():
-
         doc = {
             "_id": f"job_{idx}",
             "title": str(row.get("job_title_short", "")),
-            "skills_list":  row['skills_list'],
+            "skills_list": row.get("skills_list", []),
             "text": (
                 f"Job Title: {row.get('job_title','')}. "
                 f"Location: {row.get('job_location','')}. "
@@ -90,31 +104,21 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
 
         f.write(json.dumps(doc, ensure_ascii=False) + "\n")
 
-print(f"Corpus: {len(df)} documents")
+print(f"Corpus: {len(df)} docs")
 
-
-# =====================================================
-# NATURAL LANGUAGE QUERY GENERATION
-# =====================================================
+# =========================
+# QUERY GENERATION
+# =========================
 
 TEMPLATES = [
-
     "Ich suche eine Stelle als {role} mit Erfahrung in {skills}.",
-
     "Gesucht wird ein {role}, der Kenntnisse in {skills} besitzt.",
-
     "Welche Jobs gibt es für jemanden mit Erfahrung in {skills}?",
-
     "Ich interessiere mich für eine Position als {role} mit Schwerpunkt auf {skills}.",
-
     "Suche eine {role}-Position, bei der {skills} gefragt sind.",
-
     "Ich möchte als {role} arbeiten und bringe Erfahrung in {skills} mit.",
-
     "Welche Stellen passen zu jemandem mit Kenntnissen in {skills}?",
-
     "Ich suche eine neue Herausforderung als {role} mit Erfahrung in {skills}.",
-
 ]
 
 REMOTE_TEXT = [
@@ -124,59 +128,40 @@ REMOTE_TEXT = [
     "Idealerweise handelt es sich um eine Remote-Stelle."
 ]
 
-
 def format_skills(skills):
-
     if len(skills) == 0:
         return "allgemeinen IT-Technologien"
-
     if len(skills) == 1:
         return skills[0]
-
     if len(skills) == 2:
         return f"{skills[0]} und {skills[1]}"
-
     return ", ".join(skills[:-1]) + " und " + skills[-1]
 
 
-
 def build_query(row):
-
     role = str(row.get("job_title_short", "")).strip()
 
     skills = row["skills_list"]
-
     if len(skills) > 3:
         skills = random.sample(skills, 3)
 
     skills_text = format_skills(skills)
 
-    template = random.choice(TEMPLATES)
-
-    query = template.format(
+    query = random.choice(TEMPLATES).format(
         role=role,
         skills=skills_text
     )
 
-    # Optional Remote Constraint
-    if row.get("job_work_from_home", False):
-        if random.random() < 0.5:
-            query += " " + random.choice(REMOTE_TEXT)
+    if row.get("job_work_from_home", False) and random.random() < 0.5:
+        query += " " + random.choice(REMOTE_TEXT)
 
     return query
 
-def normalize_skill(s):
-    return s.strip().lower()
-
-df["skills_list"] = df["skills_list"].apply(
-    lambda skills: list(set(normalize_skill(s) for s in skills))
-)
-
-# =====================================================
+# =========================
 # QUERY + QRELS
-# =====================================================
+# =========================
 
-print("Generating natural language queries...")
+print("Generating queries...")
 
 with open(OUTPUT_QUERIES, "w", encoding="utf-8") as qf, \
      open(OUTPUT_QRELS, "w", encoding="utf-8") as rf:
@@ -188,18 +173,14 @@ with open(OUTPUT_QUERIES, "w", encoding="utf-8") as qf, \
         qid = f"q{idx}"
         docid = f"job_{idx}"
 
-        query = {
+        qf.write(json.dumps({
             "_id": qid,
             "text": build_query(row)
-        }
+        }, ensure_ascii=False) + "\n")
 
-        qf.write(json.dumps(query, ensure_ascii=False) + "\n")
-
-        # Self-match Ground Truth
         rf.write(f"{qid}\t{docid}\t1\n")
 
 print(f"Queries: {len(df)}")
 print(f"Qrels: {len(df)}")
-
-print("\nDone.")
+print("Done.")
 print(f"Saved to: {OUTPUT_DIR}")

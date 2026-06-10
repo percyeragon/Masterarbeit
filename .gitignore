@@ -26,4 +26,4 @@ Thumbs.db
 data/
 logs/
 *.log
-src/evaluation/results/
+results/

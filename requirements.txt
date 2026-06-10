@@ -1,0 +1,53 @@
+# =========================
+# CORE DATA HANDLING
+# =========================
+pandas>=2.0
+numpy>=1.24
+
+# =========================
+# IR / RETRIEVAL
+# =========================
+rank-bm25>=0.2.2
+scikit-learn>=1.3
+
+# =========================
+# DENSE RETRIEVAL
+# =========================
+sentence-transformers>=2.7.0
+torch>=2.1
+
+# FAISS (CPU version is safest for reproducibility)
+faiss-cpu>=1.7.4
+
+# =========================
+# RERANKING
+# =========================
+transformers>=4.40
+tokenizers>=0.15
+
+# =========================
+# GRAPH / KG (optional but useful)
+# =========================
+networkx>=3.2
+
+# =========================
+# EVALUATION
+# =========================
+tqdm>=4.66
+
+# =========================
+# VISUALIZATION
+# =========================
+matplotlib>=3.8
+seaborn>=0.13
+
+# =========================
+# UTILITIES
+# =========================
+python-dotenv>=1.0
+pyyaml>=6.0
+
+# =========================
+# DEV / DEBUG (optional but useful in thesis)
+# =========================
+ipykernel>=6.29

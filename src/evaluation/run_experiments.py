@@ -20,8 +20,29 @@ from plots import plot_metrics
 from plot_error_analysis import plot_error_analysis
 from query_difficulty_plot import plot_query_difficulty
 from evaluation_suite import run_all_figures
+import argparse
 
+import argparse
+from pathlib import Path
 
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--dataset",
+    required=True,
+    help="Path to BEIR dataset folder"
+)
+
+parser.add_argument(
+    "--tag",
+    default="default",
+    help="Experiment tag (e.g. natural, keyword)"
+)
+
+args = parser.parse_args()
+
+dataset_path = Path(args.dataset)
+tag = args.tag
 # =====================================================
 # DATA LOADING
 # =====================================================
@@ -54,15 +75,6 @@ def load_qrels(path):
 
     return qrels
 
-
-# =====================================================
-# PATHS
-# =====================================================
-
-CORPUS_PATH = "../../data/processed/jobs_beir_keyword/corpus.jsonl"
-QUERIES_PATH = "../../data/processed/jobs_beir_keyword/queries.jsonl"
-QRELS_PATH = "../../data/processed/jobs_beir_keyword/qrels/test.tsv"
-
 RESULT_DIR = Path("results")
 PLOT_DIR = RESULT_DIR / "plots"
 
@@ -76,6 +88,9 @@ PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 print("Loading data...")
 
+CORPUS_PATH = dataset_path / "corpus.jsonl"
+QUERIES_PATH = dataset_path / "queries.jsonl"
+QRELS_PATH = dataset_path / "qrels" / "test.tsv"
 corpus = load_jsonl(CORPUS_PATH)
 queries = load_jsonl(QUERIES_PATH)
 qrels = load_qrels(QRELS_PATH)
