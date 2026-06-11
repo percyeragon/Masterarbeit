@@ -1,6 +1,7 @@
 from rank_bm25 import BM25Okapi
 import numpy as np
 
+
 class BM25Retriever:
 
     def __init__(self, corpus):
@@ -13,6 +14,7 @@ class BM25Retriever:
         self.bm25 = BM25Okapi(tokenized)
 
     def get_scores(self, query):
+
         tokenized_query = query.lower().split()
         return self.bm25.get_scores(tokenized_query)
 
@@ -22,4 +24,18 @@ class BM25Retriever:
 
         top_k_idx = np.argsort(scores)[::-1][:k]
 
-        return [self.doc_ids[i] for i in top_k_idx]
+        return [
+            self.doc_ids[i]
+            for i in top_k_idx
+        ]
+
+    def search_with_scores(self, query, k=10):
+
+        scores = self.get_scores(query)
+
+        top_k_idx = np.argsort(scores)[::-1][:k]
+
+        return [
+            (self.doc_ids[i], float(scores[i]))
+            for i in top_k_idx
+        ]

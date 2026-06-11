@@ -4,6 +4,7 @@ from pathlib import Path
 
 from src.retrieval.bm25_retrieval import BM25Retriever
 from src.retrieval.dense_retrieval import DenseRetriever
+from src.retrieval.hybrid_fusion import HybridFusionRetriever
 
 from src.retrieval.hybrid_rrf import HybridRRF
 from src.retrieval.hybrid_rrf_kg import HybridRRFKG
@@ -11,6 +12,10 @@ from src.retrieval.hybrid_rrf_ce import HybridRRFCE
 from src.retrieval.hybrid_rrf_kg_ce import HybridRRFKGCE
 
 from src.retrieval.query_expansion import QueryExpander
+
+from src.rerank.ltr_dataset import LTRDatasetBuilder
+from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
+from src.rerank.xgb_fusion import XGBFusionModel
 
 from src.evaluation.evaluators import evaluate_model
 from src.evaluation.error_analysis import analyze_errors
@@ -130,7 +135,35 @@ hybrid_rrf_kg_ce = HybridRRFKGCE(
     dense=dense,
     corpus=corpus
 )
+hybrid_fusion = HybridFusionRetriever(
+    bm25_retriever=bm25,
+    dense_retriever=dense,
+    alpha=0.2
+)
+# =====================================================
+# INITIALIZE XGB FUSION RETRIEVER
+# =====================================================
 
+print("Initializing XGB fusion retriever...")
+
+builder = LTRDatasetBuilder(
+    bm25=bm25,
+    dense=dense,
+    corpus=corpus,
+    qrels=qrels
+)
+
+X, y, group = builder.build(queries, candidate_k=50)
+
+model = XGBFusionModel()
+model.train(X, y, group=group)
+
+fusion_retriever = XGBFusionRetriever(
+    bm25=bm25,
+    dense=dense,
+    model=model,
+    corpus=corpus
+)
 
 # =====================================================
 # SEARCH WRAPPERS
@@ -171,28 +204,48 @@ def hybrid_rrf_search_qe(query, k=10):
     expanded_query = query_expander.expand(query)
     return hybrid_rrf.search(expanded_query, k)
 
+def hybrid_fusion_search(query, k=10):
+    return hybrid_fusion.search(query, k)
+
+def hybrid_fusion_search_qe(query, k=10):
+    expanded_query = query_expander.expand(query)
+    return hybrid_fusion.search(expanded_query, k)
+
+def xgb_fusion_search(query, k=10):
+    return fusion_retriever.search(query, k)
+
+def xgb_fusion_search_qe(query, k=10):
+    expanded_query = query_expander.expand(query)
+    return fusion_retriever.search(expanded_query, k)
+
 # =====================================================
 # MODELS
 # =====================================================
 
 models = [
     ("BM25", bm25_search),
-    ("BM25+QE", bm25_search_qe),
+    # ("BM25+QE", bm25_search_qe),
 
     ("Dense", dense_search),
-    ("Dense+QE", dense_search_qe),
+    # ("Dense+QE", dense_search_qe),
 
     ("Hybrid-RRF", hybrid_rrf_search),
-    ("Hybrid-RRF+QE", hybrid_rrf_search_qe),
+    # ("Hybrid-RRF+QE", hybrid_rrf_search_qe),
 
     ("Hybrid-RRF+KG", hybrid_rrf_kg_search),
-    ("Hybrid-RRF+KG+QE", lambda q, k=10: hybrid_rrf_kg_search(query_expander.expand(q), k)),
+    # ("Hybrid-RRF+KG+QE", lambda q, k=10: hybrid_rrf_kg_search(query_expander.expand(q), k)),
 
     ("Hybrid-RRF+CE", hybrid_rrf_ce_search),
-    ("Hybrid-RRF+CE+QE", lambda q, k=10: hybrid_rrf_ce_search(query_expander.expand(q), k)),
+    # ("Hybrid-RRF+CE+QE", lambda q, k=10: hybrid_rrf_ce_search(query_expander.expand(q), k)),
 
     ("Hybrid-RRF+KG+CE", hybrid_rrf_kg_ce_search),
-    ("Hybrid-RRF+KG+CE+QE", lambda q, k=10: hybrid_rrf_kg_ce_search(query_expander.expand(q), k)),
+    # ("Hybrid-RRF+KG+CE+QE", lambda q, k=10: hybrid_rrf_kg_ce_search(query_expander.expand(q), k)),
+
+    ("Hybrid-Fusion", hybrid_fusion_search),
+    ("Hybrid-Fusion+QE", hybrid_fusion_search_qe),
+
+    ("XGB-Fusion", xgb_fusion_search),
+    ("XGB-Fusion+QE", xgb_fusion_search_qe)
 ]
 
 
@@ -320,7 +373,9 @@ models_dict = {
     "Hybrid-RRF": hybrid_rrf_search,
     "Hybrid-RRF+KG": hybrid_rrf_kg_search,
     "Hybrid-RRF+CE": hybrid_rrf_ce_search,
-    "Hybrid-RRF+KG+CE": hybrid_rrf_kg_ce_search
+    "Hybrid-RRF+KG+CE": hybrid_rrf_kg_ce_search,
+    "Hybrid-Fusion": hybrid_fusion_search,
+    "XGB-Fusion": xgb_fusion_search,
 }
 
 error_df, summary = analyze_errors(

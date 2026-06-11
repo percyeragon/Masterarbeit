@@ -33,10 +33,36 @@ class DenseRetriever:
 
     def search(self, query, k=10):
 
-        q_emb = self.model.encode([query], convert_to_numpy=True)
+        q_emb = self.model.encode(
+            [query],
+            convert_to_numpy=True
+        )
 
         faiss.normalize_L2(q_emb)
 
         scores, idx = self.index.search(q_emb, k)
 
         return [self.doc_ids[i] for i in idx[0]]
+
+
+    def search_with_scores(self, query, k=10):
+
+        q_emb = self.model.encode(
+            [query],
+            convert_to_numpy=True
+        )
+
+        faiss.normalize_L2(q_emb)
+
+        scores, idx = self.index.search(q_emb, k)
+
+        return [
+            (
+                self.doc_ids[i],
+                float(score)
+            )
+            for i, score in zip(
+                idx[0],
+                scores[0]
+            )
+        ]
