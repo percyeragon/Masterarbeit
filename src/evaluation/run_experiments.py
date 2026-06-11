@@ -242,10 +242,10 @@ models = [
     # ("Hybrid-RRF+KG+CE+QE", lambda q, k=10: hybrid_rrf_kg_ce_search(query_expander.expand(q), k)),
 
     ("Hybrid-Fusion", hybrid_fusion_search),
-    ("Hybrid-Fusion+QE", hybrid_fusion_search_qe),
+    #("Hybrid-Fusion+QE", hybrid_fusion_search_qe),
 
     ("XGB-Fusion", xgb_fusion_search),
-    ("XGB-Fusion+QE", xgb_fusion_search_qe)
+    #("XGB-Fusion+QE", xgb_fusion_search_qe)
 ]
 
 

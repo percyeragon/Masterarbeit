@@ -9,6 +9,7 @@ DATA_DIR := data/processed
 # Transform scripts
 TRANSFORM_NATURAL := src.transform_data.transform_data_jobs_natural_queries
 TRANSFORM_KEYWORD := src.transform_data.transform_data_jobs_keyword_queries
+TRANSFORM_MIXED := src.transform_data.transform_data_jobs_mixed_queries
 
 # Evaluation script
 RUN_SCRIPT := src.evaluation.run_experiments
@@ -57,6 +58,12 @@ transform-keyword:
 		--input $(DATA_RAW) \
 		--output $(DATA_DIR)/jobs_beir_keyword \
 		--size $(SIZE)
+
+transform-mixed:
+	$(PYTHON) -m $(TRANSFORM_MIXED) \
+		--input $(DATA_RAW) \
+		--output $(DATA_DIR)/jobs_beir_mixed \
+		--size $(SIZE)
 # =====================================================
 # EXPERIMENTS
 # =====================================================
@@ -77,6 +84,13 @@ endif
 		--dataset $(DATA_DIR)/jobs_beir_keyword \
 		--tag keyword_$(SIZE)
 
+mixed:
+ifndef SIZE
+	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
+endif
+	$(PYTHON) -m $(RUN_SCRIPT) \
+		--dataset $(DATA_DIR)/jobs_beir_mixed \
+		--tag mixed_$(SIZE)
 # =====================================================
 # CLEAN
 # =====================================================
