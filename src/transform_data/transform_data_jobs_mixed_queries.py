@@ -246,11 +246,12 @@ def build_query(row):
 # =====================================================
 # QRELS (MULTI + GRADED)
 # =====================================================
-
 print("Generating queries + qrels...")
 
 queries = {}
 qrels = []
+
+TOP_K = 10  # wichtig für Stability
 
 for idx, row in df.iterrows():
 
@@ -259,26 +260,55 @@ for idx, row in df.iterrows():
 
     queries[qid] = build_query(row)
 
-    target_skills = row["skills_list"]
+    target_skills = set(row["skills_list"])
 
-    # ALWAYS include original doc as strongest relevance
+    # -------------------------
+    # 1. SELF MATCH (max relevance)
+    # -------------------------
     qrels.append((qid, docid, 3))
 
-    # compare with all other docs
-    for idx2, row2 in df.iterrows():
+    scored_docs = []
+
+    # -------------------------
+    # 2. ONLY SAMPLE subset (CRITICAL FIX)
+    # -------------------------
+    sample_indices = random.sample(
+        list(df.index),
+        min(len(df), 50)   # statt O(n²)
+    )
+
+    for idx2 in sample_indices:
 
         if idx2 == idx:
             continue
+
+        row2 = df.iloc[idx2]
 
         overlap = skill_overlap(
             target_skills,
             row2["skills_list"]
         )
 
-        score = relevance_score(overlap, False)
+        # graded relevance
+        if overlap >= 4:
+            score = 2
+        elif overlap >= 2:
+            score = 1
+        else:
+            continue
 
-        if score > 0:
-            qrels.append((qid, f"job_{idx2}", score))
+        scored_docs.append((f"job_{idx2}", score))
+
+    # -------------------------
+    # 3. TOP-K ONLY (VERY IMPORTANT)
+    # -------------------------
+    scored_docs = sorted(
+        scored_docs,
+        key=lambda x: x[1],
+        reverse=True
+    )[:TOP_K]
+
+    qrels.extend([(qid, d, s) for d, s in scored_docs])
 
 # =====================================================
 # SAVE QUERIES
