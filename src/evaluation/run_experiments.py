@@ -71,10 +71,11 @@ def load_qrels(path):
 
         for line in f:
 
-            qid, docid, _ = line.strip().split("\t")
+            qid, docid, score = line.strip().split("\t")
+            score = float(score)
 
             qrels.setdefault(qid, {})
-            qrels[qid][docid] = 1
+            qrels[qid][docid] = score
 
     return qrels
 
