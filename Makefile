@@ -1,9 +1,7 @@
 # =====================================================
 # Masterarbeit: Retrieval Experiments Pipeline
 # =====================================================
-
 PYTHON := .env/bin/python
-
 DATA_DIR := data/processed
 
 # Transform scripts
@@ -11,31 +9,54 @@ TRANSFORM_NATURAL := src.transform_data.transform_data_jobs_natural_queries
 TRANSFORM_KEYWORD := src.transform_data.transform_data_jobs_keyword_queries
 TRANSFORM_MIXED := src.transform_data.transform_data_jobs_mixed_queries
 
-# Evaluation script
+# Evaluation scripts
 RUN_SCRIPT := src.evaluation.run_experiments
+RUN_PIPELINE_SCRIPT := src.evaluation.run_pipeline_experiment
+RUN_GRID_SCRIPT := src.evaluation.run_pipeline_grid
 
 # Default dataset sizes
 SIZE ?= full
 
+# Component-test defaults
+DATASET ?= natural
+BASE ?= bm25
+
+QE_FLAG     := $(if $(QE),--qe,)
+KG_FLAG     := $(if $(KG),--kg,)
+CE_FLAG     := $(if $(CE),--ce,)
+NORM_FLAG   := $(if $(NORM),--normalize-scores,)
+TAG_FLAG    := $(if $(TAG),--tag $(TAG),)
+K_FLAG      := $(if $(K),--k $(K),)
+CANDK_FLAG  := $(if $(CANDIDATE_K),--candidate-k $(CANDIDATE_K),)
+ALPHA_FLAG  := $(if $(ALPHA),--alpha $(ALPHA),)
+
+# Grid-test (volle Kombinatorik) defaults
+BASES_FLAG  := $(if $(BASES),--bases $(BASES),)
+SKIPQE_FLAG := $(if $(SKIP_QE),--skip-qe,)
+SKIPKG_FLAG := $(if $(SKIP_KG),--skip-kg,)
+SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
+
 # =====================================================
 # HELP
 # =====================================================
-
-.PHONY: help setup transform-natural transform-keyword natural keyword clean
+.PHONY: help setup transform-natural transform-keyword transform-mixed natural keyword mixed component grid clean
 
 help:
 	@echo "Targets:"
 	@echo "  make setup"
 	@echo "  make transform-natural SIZE=1000"
 	@echo "  make transform-keyword SIZE=1000"
+	@echo "  make transform-mixed SIZE=1000"
 	@echo "  make natural SIZE=1000"
 	@echo "  make keyword SIZE=1000"
+	@echo "  make mixed SIZE=1000"
+	@echo "  make component DATASET=natural BASE=bm25 [QE=1] [KG=1] [CE=1] [NORM=1] [TAG=...] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
+	@echo "  make grid DATASET=natural [BASES=\"bm25 dense\"] [SKIP_QE=1] [SKIP_KG=1] [SKIP_CE=1] [NORM=1] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make clean"
 
 # =====================================================
 # SETUP
 # =====================================================
-
 setup:
 	python3 -m venv .env
 	.env/bin/pip install -r requirements.txt
@@ -43,9 +64,7 @@ setup:
 # =====================================================
 # DATA TRANSFORMATION
 # =====================================================
-
 DATA_RAW := data/raw/data_jobs.csv
-DATA_DIR := data/processed
 
 transform-natural:
 	$(PYTHON) -m $(TRANSFORM_NATURAL) \
@@ -64,10 +83,10 @@ transform-mixed:
 		--input $(DATA_RAW) \
 		--output $(DATA_DIR)/jobs_beir_mixed \
 		--size $(SIZE)
-# =====================================================
-# EXPERIMENTS
-# =====================================================
 
+# =====================================================
+# FULL EXPERIMENTS (alle Modelle auf einmal, run_experiments.py)
+# =====================================================
 natural:
 ifndef SIZE
 	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
@@ -91,10 +110,37 @@ endif
 	$(PYTHON) -m $(RUN_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_beir_mixed \
 		--tag mixed_$(SIZE)
+
+# =====================================================
+# COMPONENT TEST (eine einzelne Kombination, run_pipeline_experiment.py)
+# =====================================================
+# Beispiele:
+#   make component BASE=bm25 KG=1
+#   make component BASE=bm25 KG=1 NORM=1
+#   make component DATASET=keyword BASE=dense CE=1
+#   make component BASE=rrf QE=1 KG=1 CE=1 TAG=rrf_full_stack
+component:
+	$(PYTHON) -m $(RUN_PIPELINE_SCRIPT) \
+		--dataset $(DATA_DIR)/jobs_beir_$(DATASET) \
+		--base $(BASE) \
+		$(QE_FLAG) $(KG_FLAG) $(CE_FLAG) $(NORM_FLAG) $(TAG_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
+
+# =====================================================
+# GRID TEST (volle Kombinatorik, run_pipeline_grid.py)
+# =====================================================
+# Beispiele:
+#   make grid DATASET=natural                     -> alle 5 Bases x QE x KG x CE (40 Läufe)
+#   make grid DATASET=natural BASES="bm25 dense"   -> nur diese Bases, volle QE/KG/CE-Kombinatorik
+#   make grid DATASET=natural SKIP_CE=1            -> Cross-Encoder-Varianten überspringen (schneller)
+#   make grid DATASET=natural NORM=1               -> Scores vor KG-Rerank normalisieren
+grid:
+	$(PYTHON) -m $(RUN_GRID_SCRIPT) \
+		--dataset $(DATA_DIR)/jobs_beir_$(DATASET) \
+		$(BASES_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
+
 # =====================================================
 # CLEAN
 # =====================================================
-
 clean:
 	rm -rf src/evaluation/results
 	rm -rf results

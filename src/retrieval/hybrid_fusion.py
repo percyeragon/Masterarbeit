@@ -7,7 +7,7 @@ class HybridFusionRetriever:
         self,
         bm25_retriever,
         dense_retriever,
-        alpha=0.2,
+        alpha=0.7,
         candidate_k=100
     ):
         self.bm25 = bm25_retriever
