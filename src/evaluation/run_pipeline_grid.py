@@ -1,25 +1,9 @@
 """
-Testet die volle Kombinatorik aller Pipeline-Bausteine in EINEM Prozess.
+Grid Evaluation für Retrieval Pipeline Kombinationen (sauber, single-process).
 
-Wichtig: das ist bewusst NICHT einfach eine Schleife über
-run_pipeline_experiment.py, weil das für jede Kombination einen neuen
-Python-Prozess starten würde — und damit Dense-Embeddings, den KG-Graph
-und das Cross-Encoder-Modell für jede der ~40 Kombinationen neu aufbauen
-müsste. Hier werden alle teuren Komponenten (BM25, Dense, QE, KG, CE,
-ggf. XGB) genau einmal initialisiert und dann für alle Kombinationen
-wiederverwendet.
-
-Standardmäßig: 5 Basis-Retriever (bm25, dense, rrf, alpha, xgb)
-             x QE (an/aus) x KG (an/aus) x CE (an/aus) = 40 Läufe.
-
-Platzierung: nach src/evaluation/run_pipeline_grid.py kopieren.
-
-Beispiele:
-
-    python -m src.evaluation.run_pipeline_grid --dataset data/processed/jobs_beir_natural
-    python -m src.evaluation.run_pipeline_grid --dataset ... --bases bm25 dense
-    python -m src.evaluation.run_pipeline_grid --dataset ... --skip-ce
-    python -m src.evaluation.run_pipeline_grid --dataset ... --normalize-scores
+- testet alle Kombinationen aus BM25 / Dense / RRF / Alpha / XGB
+- kombiniert mit QE / KG / CE
+- speichert Grid-Results + Plots
 """
 
 import argparse
@@ -28,6 +12,9 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import os
 
 from src.retrieval.bm25_retrieval import BM25Retriever
 from src.retrieval.dense_retrieval import DenseRetriever
@@ -36,6 +23,7 @@ from src.retrieval.kg_reranker import KGReranker
 from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 from src.retrieval.query_expansion import QueryExpander
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
+
 from src.retrieval.pipeline import (
     BM25Scorer,
     DenseScorer,
@@ -44,14 +32,20 @@ from src.retrieval.pipeline import (
     XGBScorer,
     ComponentPipeline,
 )
+
 from src.rerank.ltr_dataset import LTRDatasetBuilder
 from src.rerank.xgb_fusion import XGBFusionModel
 
 from src.evaluation.evaluators import evaluate_model
+from src.evaluation.plots import plot_metrics, plot_delta_effects, plot_heatmap
 
 
 ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
 
+
+# =====================================================
+# DATA LOADING
+# =====================================================
 
 def load_jsonl(path):
     data = {}
@@ -72,27 +66,58 @@ def load_qrels(path):
     return qrels
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Volle Kombinatorik aller Pipeline-Bausteine testen."
-    )
+# =====================================================
+# PLOTTING
+# =====================================================
 
-    parser.add_argument("--dataset", required=True, help="Pfad zum BEIR-Datensatz-Ordner")
-    parser.add_argument(
-        "--bases",
-        nargs="+",
-        default=ALL_BASES,
-        choices=ALL_BASES,
-        help="Welche Basis-Retriever einbeziehen (default: alle 5)",
-    )
-    parser.add_argument("--skip-qe", action="store_true", help="QE-Variante überspringen")
-    parser.add_argument("--skip-kg", action="store_true", help="KG-Variante überspringen")
-    parser.add_argument("--skip-ce", action="store_true", help="CE-Variante überspringen")
-    parser.add_argument(
-        "--normalize-scores",
-        action="store_true",
-        help="Candidate-Scores vor KG-Rerank normalisieren (empfohlen, sobald bm25/dense im Spiel sind)",
-    )
+def plot_metrics(df, save_path):
+
+    os.makedirs(Path(save_path).parent, exist_ok=True)
+
+    metrics = ["Recall@10", "MRR@10", "nDCG@10"]
+
+    df_sorted = df.sort_values("nDCG@10", ascending=False)
+
+    models = df_sorted["model"].tolist()
+    x = np.arange(len(models))
+    width = 0.25
+
+    plt.figure(figsize=(12, 6))
+
+    for i, metric in enumerate(metrics):
+        plt.bar(
+            x + i * width,
+            df_sorted[metric],
+            width,
+            label=metric
+        )
+
+    plt.xticks(x + width, models, rotation=45, ha="right")
+    plt.ylabel("Score")
+    plt.title("Retrieval Pipeline Comparison")
+    plt.legend()
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
+    print(f"Saved plot: {save_path}")
+
+
+# =====================================================
+# MAIN
+# =====================================================
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--bases", nargs="+", default=ALL_BASES)
+    parser.add_argument("--skip-qe", action="store_true")
+    parser.add_argument("--skip-kg", action="store_true")
+    parser.add_argument("--skip-ce", action="store_true")
+    parser.add_argument("--normalize-scores", action="store_true")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--candidate-k", type=int, default=50)
     parser.add_argument("--alpha", type=float, default=0.2)
@@ -109,48 +134,57 @@ def main():
     needs_dense = any(b in {"dense", "rrf", "alpha", "xgb"} for b in args.bases)
 
     # =====================================================
-    # TEURE KOMPONENTEN — genau einmal bauen
+    # COMPONENTS (ONCE)
     # =====================================================
 
     print("Initializing BM25...")
     bm25 = BM25Retriever(corpus)
 
-    dense = None
-    if needs_dense:
-        print("Initializing Dense retriever...")
-        dense = DenseRetriever(corpus)
+    dense = DenseRetriever(corpus) if needs_dense else None
 
-    print("Initializing Query Expander...")
-    query_expander = None if args.skip_qe else QueryExpander(
-        bm25=bm25, corpus=corpus, doc_ids=bm25.doc_ids
-    )
+    query_expander = None
+    if not args.skip_qe:
+        query_expander = QueryExpander(
+            bm25=bm25,
+            corpus=corpus,
+            doc_ids=bm25.doc_ids
+        )
 
-    kg_reranker = None
-    if not args.skip_kg:
-        print("Initializing KG Reranker (baut Skill-Graph, kann dauern)...")
-        kg_reranker = KGReranker(corpus)
-
-    ce_reranker = None
-    if not args.skip_ce:
-        print("Initializing Cross-Encoder...")
-        ce_reranker = CrossEncoderReranker()
+    kg_reranker = KGReranker(corpus) if not args.skip_kg else None
+    ce_reranker = CrossEncoderReranker() if not args.skip_ce else None
 
     alpha_retriever = None
     if "alpha" in args.bases:
         alpha_retriever = HybridFusionRetriever(
-            bm25_retriever=bm25, dense_retriever=dense, alpha=args.alpha
+            bm25_retriever=bm25,
+            dense_retriever=dense,
+            alpha=args.alpha
         )
 
     xgb_retriever = None
     if "xgb" in args.bases:
-        print("Building LTR dataset + training XGB model...")
-        builder = LTRDatasetBuilder(bm25=bm25, dense=dense, corpus=corpus, qrels=qrels)
+        print("Training XGB...")
+        builder = LTRDatasetBuilder(
+            bm25=bm25,
+            dense=dense,
+            corpus=corpus,
+            qrels=qrels
+        )
         X, y, group = builder.build(queries, candidate_k=50)
+
         model = XGBFusionModel()
         model.train(X, y, group=group)
+
         xgb_retriever = XGBFusionRetriever(
-            bm25=bm25, dense=dense, model=model, corpus=corpus
+            bm25=bm25,
+            dense=dense,
+            model=model,
+            corpus=corpus
         )
+
+    # =====================================================
+    # SCORERS
+    # =====================================================
 
     def make_scorer(base):
         if base == "bm25":
@@ -166,28 +200,30 @@ def main():
         raise ValueError(base)
 
     # =====================================================
-    # KOMBINATIONEN AUFBAUEN
+    # COMBINATIONS
     # =====================================================
 
-    qe_options = [False] if (args.skip_qe or query_expander is None) else [False, True]
-    kg_options = [False] if (args.skip_kg or kg_reranker is None) else [False, True]
-    ce_options = [False] if (args.skip_ce or ce_reranker is None) else [False, True]
+    qe_opts = [False] if (args.skip_qe or query_expander is None) else [False, True]
+    kg_opts = [False] if (args.skip_kg or kg_reranker is None) else [False, True]
+    ce_opts = [False] if (args.skip_ce or ce_reranker is None) else [False, True]
 
-    combos = list(itertools.product(args.bases, qe_options, kg_options, ce_options))
+    combos = list(itertools.product(args.bases, qe_opts, kg_opts, ce_opts))
 
-    print(f"\n{len(combos)} Kombinationen werden getestet...\n")
+    print(f"\nRunning {len(combos)} combinations...\n")
 
-    RESULT_DIR = Path("results") / "components"
+    RESULT_DIR = Path("results/components")
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
     rows = []
 
+    # =====================================================
+    # EVAL LOOP
+    # =====================================================
+
     for base, use_qe, use_kg, use_ce in combos:
 
-        scorer = make_scorer(base)
-
         pipeline = ComponentPipeline(
-            scorer=scorer,
+            scorer=make_scorer(base),
             corpus=corpus,
             query_expander=query_expander if use_qe else None,
             kg_reranker=kg_reranker if use_kg else None,
@@ -197,17 +233,23 @@ def main():
         )
 
         tag = pipeline.name
-        print(f"-> {tag}")
+        print("->", tag)
 
         metrics, per_query = evaluate_model(
-            pipeline.search, queries, qrels, k=args.k
+            pipeline.search,
+            queries,
+            qrels,
+            k=args.k
         )
 
-        rows.append({"combination": tag, **metrics})
+        rows.append({
+            "model": tag,
+            **metrics
+        })
 
-        safe_tag = tag.replace("+", "_")
-        with open(RESULT_DIR / f"{safe_tag}_per_query.json", "w", encoding="utf-8") as f:
-            json.dump(per_query, f, indent=2, ensure_ascii=False)
+        safe = tag.replace("+", "_")
+        with open(RESULT_DIR / f"{safe}.json", "w") as f:
+            json.dump(per_query, f, indent=2)
 
     # =====================================================
     # SUMMARY
@@ -216,13 +258,33 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(RESULT_DIR / "grid_summary.csv", index=False)
 
-    print("\n=== ALLE KOMBINATIONEN ===")
-    if "nDCG@10" in df.columns:
-        print(df.sort_values(by="nDCG@10", ascending=False))
-    else:
-        print(df)
+    # wichtig für stabile Plots
+    df["model"] = df["model"].astype(str)
 
-    print(f"\nGespeichert: {RESULT_DIR / 'grid_summary.csv'}")
+    print("\n=== RESULTS ===")
+    print(df.sort_values("nDCG@10", ascending=False))
+
+    # =====================================================
+    # PLOTS
+    # =====================================================
+
+    plot_metrics(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_grouped.png")
+    )
+
+    plot_delta_effects(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_delta.png")
+    )
+
+    plot_heatmap(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_heatmap.png")
+    )
+
+    print("\nAll plots generated.")
+
 
 
 if __name__ == "__main__":
