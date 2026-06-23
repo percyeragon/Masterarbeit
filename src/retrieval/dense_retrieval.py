@@ -11,7 +11,7 @@ class DenseRetriever:
         self.texts = [corpus[cid]["text"] for cid in self.doc_ids]
 
         self.model = SentenceTransformer(
-            "all-MiniLM-L6-v2"
+            "BAAI/bge-m3"
              # fallback automatisch CPU falls nicht vorhanden
         )
 

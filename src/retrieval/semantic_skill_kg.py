@@ -5,7 +5,7 @@ from collections import defaultdict
 
 class SemanticSkillKG:
 
-    def __init__(self, corpus, model_name="all-MiniLM-L6-v2"):
+    def __init__(self, corpus, model_name="BAAI/bge-m3"):
 
         self.model = SentenceTransformer(model_name)
 

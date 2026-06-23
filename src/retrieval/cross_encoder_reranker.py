@@ -4,7 +4,7 @@ import numpy as np
 
 class CrossEncoderReranker:
 
-    def __init__(self, model_name="cross-encoder/ms-marco-MiniLM-L-6-v2"):
+    def __init__(self, model_name="BAAI/bge-reranker-v2-m3"):
 
         self.model = CrossEncoder(model_name)
 
