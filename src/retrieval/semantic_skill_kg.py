@@ -1,83 +1,181 @@
 from sentence_transformers import SentenceTransformer
 import numpy as np
 from collections import defaultdict
+import re
 
 
 class SemanticSkillKG:
 
-    def __init__(self, corpus, model_name="BAAI/bge-m3"):
-
+    def __init__(
+        self,
+        corpus,
+        model_name="BAAI/bge-m3",
+        sim_threshold_skill=0.62,
+        sim_threshold_query=0.55,
+        min_term_len=3
+    ):
         self.model = SentenceTransformer(model_name)
 
-        self.skills_vocab = set()
-        self.skill_embeddings = {}
+        self.sim_threshold_skill = sim_threshold_skill
+        self.sim_threshold_query = sim_threshold_query
+        self.min_term_len = min_term_len
 
-        self.graph = defaultdict(set)
+        # graph
+        self.jobs = {}                  # job_id -> text
+        self.job_terms = defaultdict(set)
+
+        self.term_vocab = set()
+        self.term_embeddings = {}
+
+        self.term_graph = defaultdict(dict)
+        self.job_embeddings = {}
 
         self._build(corpus)
 
+    # -------------------------------------------------
+    # 1. TERM EXTRACTION (NO LABELS AVAILABLE)
+    # -------------------------------------------------
+    def _extract_terms(self, text: str):
+        """
+        Lightweight candidate term extraction.
+        Replaceable with KeyBERT / LLM / NER later.
+        """
+        text = text.lower()
+
+        # keep multi-word light structure via n-grams (simple heuristic)
+        tokens = re.findall(r"[a-zäöüß]+", text)
+
+        stop = {
+            "und", "oder", "für", "mit", "eine", "einer", "einem",
+            "der", "die", "das", "im", "in", "am", "bei", "als",
+            "ich", "suche", "stelle", "vollzeit", "teilzeit"
+        }
+
+        tokens = [t for t in tokens if t not in stop and len(t) >= self.min_term_len]
+
+        # unigram + lightweight bigram reconstruction
+        bigrams = [" ".join(tokens[i:i+2]) for i in range(len(tokens)-1)]
+
+        return set(tokens + bigrams)
+
+    # -------------------------------------------------
+    # 2. BUILD GRAPH
+    # -------------------------------------------------
     def _build(self, corpus):
 
-        for doc in corpus.values():
-            skills = doc.get("skills_list", [])
-            skills = [s.lower().strip() for s in skills]
+        for doc_id, doc in corpus.items():
 
-            for s in skills:
-                self.skills_vocab.add(s)
+            text = doc.get("text", "")
+            self.jobs[doc_id] = text
 
-        # embed all skills once
-        skills_list = list(self.skills_vocab)
-        embeddings = self.model.encode(skills_list, normalize_embeddings=True)
+            terms = self._extract_terms(text)
 
-        for skill, emb in zip(skills_list, embeddings):
-            self.skill_embeddings[skill] = emb
+            self.job_terms[doc_id].update(terms)
+            self.term_vocab.update(terms)
 
-        # build semantic edges
-        for i, s1 in enumerate(skills_list):
-            for j, s2 in enumerate(skills_list):
-                if i >= j:
-                    continue
+        # -------------------------
+        # TERM EMBEDDINGS
+        # -------------------------
+        terms = list(self.term_vocab)
 
-                sim = np.dot(
-                    self.skill_embeddings[s1],
-                    self.skill_embeddings[s2]
-                )
+        emb = self.model.encode(terms, normalize_embeddings=True)
 
-                if sim > 0.6:
-                    self.graph[s1].add(s2)
-                    self.graph[s2].add(s1)
+        self.term_embeddings = {
+            t: e for t, e in zip(terms, emb)
+        }
 
-    def extract_query_skills(self, query, threshold=0.55):
+        # -------------------------
+        # TERM GRAPH (semantic similarity)
+        # -------------------------
+        for i, t1 in enumerate(terms):
+            for j in range(i + 1, len(terms)):
 
+                t2 = terms[j]
+
+                sim = float(np.dot(
+                    self.term_embeddings[t1],
+                    self.term_embeddings[t2]
+                ))
+
+                if sim >= self.sim_threshold_skill:
+                    self.term_graph[t1][t2] = sim
+                    self.term_graph[t2][t1] = sim
+
+        # -------------------------
+        # JOB EMBEDDINGS
+        # -------------------------
+        job_ids = list(self.jobs.keys())
+        job_texts = list(self.jobs.values())
+
+        job_emb = self.model.encode(job_texts, normalize_embeddings=True)
+
+        self.job_embeddings = {
+            jid: e for jid, e in zip(job_ids, job_emb)
+        }
+
+    # -------------------------------------------------
+    # 3. QUERY → TERMS
+    # -------------------------------------------------
+    def extract_query_terms(self, query: str):
         q_emb = self.model.encode(query, normalize_embeddings=True)
 
-        matched = []
+        scored = []
 
-        for skill, emb in self.skill_embeddings.items():
+        for term, emb in self.term_embeddings.items():
+            sim = float(np.dot(q_emb, emb))
+            if sim >= self.sim_threshold_query:
+                scored.append((term, sim))
 
-            sim = np.dot(q_emb, emb)
+        scored.sort(key=lambda x: x[1], reverse=True)
 
-            if sim > threshold:
-                matched.append(skill)
+        return [t for t, _ in scored]
 
-        return matched
+    # -------------------------------------------------
+    # 4. JOB SCORING (GRAPH + EXACT + SEMANTIC)
+    # -------------------------------------------------
+    def score_job(self, query_terms, job_id):
 
-    def similarity(self, query_skills, doc_skills):
+        job_terms = self.job_terms[job_id]
 
-        if not query_skills or not doc_skills:
-            return 0.0
+        score = 0.0
 
-        score = 0
+        for qt in query_terms:
+            for jt in job_terms:
 
-        doc_skills = [d.lower().strip() for d in doc_skills]
+                # exact match boost
+                if qt == jt:
+                    score += 2.0
 
-        for qs in query_skills:
-            for ds in doc_skills:
+                # semantic neighbor boost
+                elif jt in self.term_graph.get(qt, {}):
+                    score += self.term_graph[qt][jt]
 
-                if qs == ds:
-                    score += 2
+        # normalize
+        return score / (len(query_terms) + len(job_terms) + 1e-9)
 
-                elif ds in self.graph.get(qs, set()):
-                    score += 1
+    # -------------------------------------------------
+    # 5. RETRIEVAL
+    # -------------------------------------------------
+    def retrieve(self, query, top_k=5):
 
-        return score / (len(query_skills) + len(doc_skills) + 1e-9)
+        query_terms = self.extract_query_terms(query)
+
+        results = []
+
+        for job_id in self.jobs:
+
+            # hybrid: KG score + dense similarity
+            kg_score = self.score_job(query_terms, job_id)
+
+            dense_score = float(np.dot(
+                self.job_embeddings[job_id],
+                self.model.encode(query, normalize_embeddings=True)
+            ))
+
+            final_score = 0.6 * kg_score + 0.4 * dense_score
+
+            results.append((job_id, final_score))
+
+        results.sort(key=lambda x: x[1], reverse=True)
+
+        return results[:top_k]

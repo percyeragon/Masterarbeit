@@ -33,6 +33,8 @@ from src.retrieval.pipeline import (
     ComponentPipeline,
 )
 
+from src.retrieval.semantic_skill_kg import SemanticSkillKG
+
 from src.rerank.ltr_dataset import LTRDatasetBuilder
 from src.rerank.xgb_fusion import XGBFusionModel
 
@@ -149,8 +151,8 @@ def main():
             corpus=corpus,
             doc_ids=bm25.doc_ids
         )
-
-    kg_reranker = KGReranker(corpus) if not args.skip_kg else None
+    kg = SemanticSkillKG(corpus)
+    kg_reranker = KGReranker(corpus, kg) if not args.skip_kg else None
     ce_reranker = CrossEncoderReranker() if not args.skip_ce else None
 
     alpha_retriever = None
