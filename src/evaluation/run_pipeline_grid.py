@@ -37,7 +37,7 @@ from src.rerank.ltr_dataset import LTRDatasetBuilder
 from src.rerank.xgb_fusion import XGBFusionModel
 
 from src.evaluation.evaluators import evaluate_model
-from src.evaluation.plots import plot_metrics, plot_delta_effects, plot_heatmap
+from src.evaluation.plots import plot_metrics, plot_delta_effects, plot_heatmap, plot_radar, plot_component_importance
 
 
 ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
@@ -282,6 +282,11 @@ def main():
         df,
         save_path=str(RESULT_DIR / "grid_plot_heatmap.png")
     )
+
+    plot_radar(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_radar.png")
+    )   
 
     print("\nAll plots generated.")
 
