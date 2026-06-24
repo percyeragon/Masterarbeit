@@ -5,9 +5,7 @@ PYTHON := .env/bin/python
 DATA_DIR := data/processed
 
 # Transform scripts
-TRANSFORM_NATURAL := src.transform_data.transform_data_jobs_natural_queries
-TRANSFORM_KEYWORD := src.transform_data.transform_data_jobs_keyword_queries
-TRANSFORM_MIXED := src.transform_data.transform_data_jobs_mixed_queries
+TRANSFORM_MIXED := src.transform_data.transform_interamt_jobs_mixed_queries
 
 # Evaluation scripts
 RUN_SCRIPT := src.evaluation.run_experiments
@@ -39,13 +37,11 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-natural transform-keyword transform-mixed natural keyword mixed component grid clean
+.PHONY: help setup transform-mixed natural keyword mixed component grid clean
 
 help:
 	@echo "Targets:"
 	@echo "  make setup"
-	@echo "  make transform-natural SIZE=1000"
-	@echo "  make transform-keyword SIZE=1000"
 	@echo "  make transform-mixed SIZE=1000"
 	@echo "  make natural SIZE=1000"
 	@echo "  make keyword SIZE=1000"
@@ -64,51 +60,23 @@ setup:
 # =====================================================
 # DATA TRANSFORMATION
 # =====================================================
-DATA_RAW := data/raw/data_jobs.csv
-
-transform-natural:
-	$(PYTHON) -m $(TRANSFORM_NATURAL) \
-		--input $(DATA_RAW) \
-		--output $(DATA_DIR)/jobs_beir_natural \
-		--size $(SIZE)
-
-transform-keyword:
-	$(PYTHON) -m $(TRANSFORM_KEYWORD) \
-		--input $(DATA_RAW) \
-		--output $(DATA_DIR)/jobs_beir_keyword \
-		--size $(SIZE)
+DATA_RAW := data/raw/output_v1.json
 
 transform-mixed:
 	$(PYTHON) -m $(TRANSFORM_MIXED) \
 		--input $(DATA_RAW) \
-		--output $(DATA_DIR)/jobs_beir_mixed \
+		--output $(DATA_DIR)/jobs_interamt_mixed \
 		--size $(SIZE)
 
 # =====================================================
 # FULL EXPERIMENTS (alle Modelle auf einmal, run_experiments.py)
 # =====================================================
-natural:
-ifndef SIZE
-	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
-endif
-	$(PYTHON) -m $(RUN_SCRIPT) \
-		--dataset $(DATA_DIR)/jobs_beir_natural \
-		--tag natural_$(SIZE)
-
-keyword:
-ifndef SIZE
-	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
-endif
-	$(PYTHON) -m $(RUN_SCRIPT) \
-		--dataset $(DATA_DIR)/jobs_beir_keyword \
-		--tag keyword_$(SIZE)
-
 mixed:
 ifndef SIZE
 	$(error SIZE nicht gesetzt (z.B. SIZE=1000))
 endif
 	$(PYTHON) -m $(RUN_SCRIPT) \
-		--dataset $(DATA_DIR)/jobs_beir_mixed \
+		--dataset $(DATA_DIR)/jobs_interamt_mixed \
 		--tag mixed_$(SIZE)
 
 # =====================================================
@@ -121,7 +89,7 @@ endif
 #   make component BASE=rrf QE=1 KG=1 CE=1 TAG=rrf_full_stack
 component:
 	$(PYTHON) -m $(RUN_PIPELINE_SCRIPT) \
-		--dataset $(DATA_DIR)/jobs_beir_$(DATASET) \
+		--dataset $(DATA_DIR)/jobs_interamt_$(DATASET) \
 		--base $(BASE) \
 		$(QE_FLAG) $(KG_FLAG) $(CE_FLAG) $(NORM_FLAG) $(TAG_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
 
@@ -135,7 +103,7 @@ component:
 #   make grid DATASET=natural NORM=1               -> Scores vor KG-Rerank normalisieren
 grid:
 	$(PYTHON) -m $(RUN_GRID_SCRIPT) \
-		--dataset $(DATA_DIR)/jobs_beir_$(DATASET) \
+		--dataset $(DATA_DIR)/jobs_interamt_$(DATASET) \
 		$(BASES_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
 
 # =====================================================

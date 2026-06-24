@@ -23,7 +23,7 @@ env/
 Thumbs.db
 
 # Data and logs
-data/
+data/processed/
 logs/
 *.log
 results/
