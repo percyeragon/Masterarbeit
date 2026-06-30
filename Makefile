@@ -6,6 +6,7 @@ DATA_DIR := data/processed
 
 # Transform scripts
 TRANSFORM_MIXED := src.transform_data.transform_interamt_jobs_mixed_queries
+TRANSFORM_EXPERT := src.transform_data.transform_interamt_jobs_expert_queries
 
 # Evaluation scripts
 RUN_SCRIPT := src.evaluation.run_experiments
@@ -61,11 +62,19 @@ setup:
 # DATA TRANSFORMATION
 # =====================================================
 DATA_RAW := data/raw/output_v1.json
+QUERIES_RAW := data/raw/queries.jsonl
 
 transform-mixed:
 	$(PYTHON) -m $(TRANSFORM_MIXED) \
 		--input $(DATA_RAW) \
 		--output $(DATA_DIR)/jobs_interamt_mixed \
+		--size $(SIZE)
+
+transform-expert:
+	$(PYTHON) -m $(TRANSFORM_EXPERT) \
+		--input $(DATA_RAW) \
+		  --queries $(QUERIES_RAW) \
+		--output $(DATA_DIR)/jobs_interamt_expert \
 		--size $(SIZE)
 
 # =====================================================
