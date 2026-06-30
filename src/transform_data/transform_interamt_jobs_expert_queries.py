@@ -381,7 +381,7 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
         if art_str:
             parts.append(f"Beschäftigung: {art_str}.")
         if p["desc_clean"]:
-            text = p["desc_clean"]
+            text = p["desc_clean"][:1000]
 
             last_dot = text.rfind(".")
 
