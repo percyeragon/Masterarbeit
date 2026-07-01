@@ -2,8 +2,8 @@ import json
 import random
 import re
 import argparse
+import sys
 from pathlib import Path
-from difflib import SequenceMatcher
 
 # =====================================================
 # CLI
@@ -33,7 +33,9 @@ random.seed(42)
 # Wie viele relevante Jobs pro Query maximal in die Qrels geschrieben werden
 TOP_K_PER_QUERY = 15
 # Mindest-Score, ab dem ein Job überhaupt als relevant gilt
-MIN_RELEVANCE_SCORE = 1
+# (auf 2 angehoben, da Score 1 vorher schon durch einen einzigen
+# zufälligen Keyword-Treffer erreichbar war -> zu viel Rauschen)
+MIN_RELEVANCE_SCORE = 2
 # Anzahl zufälliger Negativ-Beispiele (Score 0) pro Query
 NEGATIVE_SAMPLES = 10
 
@@ -80,6 +82,8 @@ def strip_html(text):
     return _WHITESPACE.sub(" ", text).strip()
 
 # ── Stoppwortliste: Grundwörter + Behördenfloskeln ohne Inhaltswert ──────────
+# (bereinigt: Duplikate entfernt, "Menschen" durch "menschen" ersetzt, da
+#  der Vergleich ohnehin immer gegen die Kleinschreibung läuft)
 STOPWORDS = {
     # Artikel, Pronomen
     "und","oder","der","die","das","des","dem","den",
@@ -89,7 +93,6 @@ STOPWORDS = {
     "dieses","diese","diesem","dieser","jene","jener","jenes",
     "welche","welcher","welches","solche","solcher","solches",
     # Präpositionen & Konjunktionen
-    "fuer","fuer","fuer",
     "für","mit","von","zur","zum","beim","bei","im","ins",
     "in","an","auf","aus","nach","seit","bis","ohne",
     "durch","über","unter","zwischen","gegen","trotz",
@@ -104,24 +107,24 @@ STOPWORDS = {
     "sollen","soll","sollte","sollten",
     "müssen","muss","musste","müsste",
     "dürfen","darf","durfte",
-    "wollen","will","wollte","wollen",
+    "wollen","will","wollte",
     "möchten","möchte","möchtest",
     # Häufige Verben in Ausschreibungen ohne semantischen Kern
-    "bieten","bietet","suchen","sucht","werden","laden",
+    "bieten","bietet","suchen","sucht","laden",
     "arbeiten","arbeitet","stehen","steht",
     "freuen","freut","freue","freust",
     "bringen","bringt","bringst",
     "nehmen","nimmt","nimmst",
     # Adverbien & Füllwörter
-    "nicht","noch","mehr","sehr","auch","bereits","bitte",
-    "hier","dort","nun","jetzt","dann","dabei","dazu",
+    "nicht","noch","mehr","sehr","bereits","bitte",
+    "hier","dort","nun","jetzt","dabei","dazu",
     "daher","davon","daran","darauf","dafür","darunter",
     "hierzu","hierfür","hierbei","hieran",
     "jedoch","zudem","außerdem","darüber","daneben",
     "insbesondere","beispielsweise","mindestens","höchstens",
     "jeweils","sowohl","entweder","weder","zwar","gerne",
     "zunächst","zuletzt","schließlich","grundsätzlich",
-    "bereits","immer","stets","regelmäßig","entsprechend",
+    "immer","stets","regelmäßig","entsprechend",
     "gemeinsam","aktiv","engagiert","flexibel","teamfähig",
     # Floskeln aus Stellenausschreibungen
     "stelle","stellen","stellenausschreibung","stellenangebot",
@@ -144,22 +147,22 @@ STOPWORDS = {
     "alle","allen","allem","aller",
     "beide","beiden","jede","jeden","jedem","jeder","jedes",
     "kein","keine","keinen","keinem","keiner",
-    "dich","euch","sich",
+    "dich","euch",
     # Verben die durch Längenfilter rutschen
-    "sorgen","bieten","suchen","stehen","laden","können","werden","umfassen","umfasst",
-    "machen","geben","nehmen","zeigen","nutzen","leiten","bauen",
-    "leben","lösen","führen","helfen","haben","halten","legen",
-    "liegen","wirken","ziehen","binden","tragen","bringen","wissen",
+    "sorgen","umfassen","umfasst",
+    "machen","geben","zeigen","nutzen","leiten","bauen",
+    "leben","lösen","führen","helfen","halten","legen",
+    "liegen","wirken","ziehen","binden","tragen","wissen",
     "spielen","setzen","finden","sehen","gehen","kommen","bleiben",
-    "lassen","halten","passen","wählen","bieten","prüfen","leiten",
-    "suchen","planen","reden","sagen","denken","starten","teilen",
+    "lassen","passen","wählen","prüfen",
+    "planen","reden","sagen","denken","starten","teilen",
     # Sehr generische Substantive die in jeder Ausschreibung vorkommen
     "aufgaben","aufgabe","aufgabengebiet","aufgabenbereich",
     "bereich","bereiche","bereichen",
     "team","teams","kollegen","kolleginnen","kolleg",
-    "haus","stelle","stellen","posten",
+    "haus","posten",
     "rahmen","umfang","inhalt","inhalte",
-    "Menschen","mensch","menschen","person","personen",
+    "mensch","menschen","person","personen",
     # URLs & Artefakte
     "www","http","https","html","nbsp","mailto",
 }
@@ -170,7 +173,6 @@ def extract_keywords(text, n=5):
     Nur Wörter ≥5 Zeichen, keine Stoppwörter, keine Großschreibung-only Tokens
     (Abkürzungen wie "BPFI", "TVöD" werden herausgefiltert).
     """
-    # Nur Wörter mit Kleinbuchstaben (schließt Abkürzungen und reine Großschreibung aus)
     tokens = re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", text)
     tokens = [t for t in tokens
               if t.lower() not in STOPWORDS
@@ -193,21 +195,20 @@ def extract_keywords(text, n=5):
 
 _TITLE_NOISE = re.compile(
     r"(?:"
-    r"\s*\([mwdxf*/]+\)"              # (m/w/d), (w-m-d) …
-    r"|\s*[mMwW]/[wWmM]/[dDxX]"      # ohne Klammern
+    r"\s*\([mwdxf*/]+\)"
+    r"|\s*[mMwW]/[wWmM]/[dDxX]"
     r"|\s*objekt-id[:\s]*\d+"
     r"|\s*az[.:\s]+[\w/-]+"
     r"|\s*kdo\w*"
     r"|\s*initiativbewerbung"
-    r"|\s*,\s*\d{5}"                  # PLZ
-    r"|\s*\(\s*\)"                    # leere Klammern
-    r"|\s*in\s+vollzeit.*$"           # "in Vollzeit, unbefristet" am Ende
+    r"|\s*,\s*\d{5}"
+    r"|\s*\(\s*\)"
+    r"|\s*in\s+vollzeit.*$"
     r"|\s*,\s*in\s+vollzeit.*$"
     r")",
     flags=re.IGNORECASE
 )
 
-# Dangling-Füllwörter am Titelende nach dem Kürzen
 _TITLE_TAIL = re.compile(
     r"\s+(und$|für\s+die|für\s+den|für\s+das|als\s+die|als\s+den|"
     r"im\s+bereich|in\s+der|in\s+den|in\s+dem|und\s+die|"
@@ -217,10 +218,9 @@ _TITLE_TAIL = re.compile(
 
 def shorten_title(title):
     title = _TITLE_NOISE.sub("", title)
-    title = re.sub(r"\[.*?\]", "", title)           # eckige Klammern
+    title = re.sub(r"\[.*?\]", "", title)
     title = re.sub(r"\s{2,}", " ", title).strip()
     title = re.sub(r"[\s,;:/()\-]+$", "", title).strip()
-    # Dangling preposition phrases am Ende
     title = _TITLE_TAIL.sub("", title).strip()
     if len(title) > 55:
         title = title[:55].rsplit(" ", 1)[0].rstrip(",;:/-()").strip()
@@ -231,7 +231,6 @@ def shorten_title(title):
 # SNIPPET-EXTRAKTION
 # =====================================================
 
-# Sätze, die typische Floskel-Eröffnungen haben → überspringen
 _FLOSKEL_PATTERNS = re.compile(
     r"^("
     r"wir\s+(sind|suchen|bieten|freuen|stehen)"
@@ -252,15 +251,14 @@ _FLOSKEL_PATTERNS = re.compile(
 
 def extract_best_snippet(raw_html, max_chars=180):
     """
-    Gibt den informativsten Satz aus der Beschreibung zurück –
-    idealerweise einen, der Aufgaben oder Qualifikationen beschreibt.
-    Überspringt Behördenvorstellungen und Selbstlob-Floskeln.
+    Gibt den informativsten Satz aus der Beschreibung zurück.
+    Wird aktuell nur zur Qualitätskontrolle im Summary-Print verwendet
+    (nicht im Corpus-Text selbst, der nutzt die volle Beschreibung).
     """
     text = strip_html(raw_html)
     sentences = re.split(r"(?<=[.!?])\s+", text)
     sentences = [s.strip() for s in sentences if 25 < len(s.strip()) < 300]
 
-    # Bevorzuge Sätze mit Aufgaben-/Qualifikationssignal
     PRIORITY_WORDS = re.compile(
         r"\b(aufgabe|aufgaben|tätigke|zuständig|verantwort|"
         r"qualifika|voraussetz|anforder|kenntniss|erfahrung|"
@@ -278,9 +276,7 @@ def extract_best_snippet(raw_html, max_chars=180):
         return ""
 
     sent = candidates[0]
-    # Only truncate if clearly too long; prefer a clean full sentence
     if len(sent) > max_chars:
-        # Try to find a natural break point at clause boundary
         clause_break = re.search(r"[,;]\s", sent[:max_chars])
         if clause_break and clause_break.end() > 30:
             sent = sent[:clause_break.start()].strip()
@@ -313,13 +309,27 @@ def get_ort(rec):
 
 print("Lade Daten...")
 
-with open(INPUT_PATH, "r", encoding="utf-8") as f:
-    raw = json.load(f)
+if not INPUT_PATH.exists():
+    sys.exit(f"FEHLER: Input-Datei nicht gefunden: {INPUT_PATH}")
+if not QUERIES_PATH.exists():
+    sys.exit(f"FEHLER: Queries-Datei nicht gefunden: {QUERIES_PATH}")
+
+try:
+    with open(INPUT_PATH, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+except json.JSONDecodeError as e:
+    sys.exit(f"FEHLER: Input-Datei ist kein gültiges JSON ({INPUT_PATH}): {e}")
 
 records = raw.get("data", [])
+if not records:
+    sys.exit(f"FEHLER: Keine Stellen im Feld 'data' von {INPUT_PATH} gefunden.")
 
 if SIZE and SIZE != "full":
-    records = random.sample(records, min(int(SIZE), len(records)))
+    try:
+        size_int = int(SIZE)
+    except ValueError:
+        sys.exit(f"FEHLER: --size muss 'full' oder eine Zahl sein, erhalten: {SIZE!r}")
+    records = random.sample(records, min(size_int, len(records)))
 
 print(f"Stellen geladen: {len(records)}")
 
@@ -381,13 +391,10 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
         if art_str:
             parts.append(f"Beschäftigung: {art_str}.")
         if p["desc_clean"]:
-            text = p["desc_clean"][:1000]
-
+            text = p["desc_clean"]
             last_dot = text.rfind(".")
-
             if last_dot > 200:
                 text = text[:last_dot + 1]
-
             parts.append(text)
 
         f.write(json.dumps({
@@ -399,8 +406,6 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
 print(f"Corpus-Größe: {len(processed)}")
 
 # =====================================================
-
-# =====================================================
 # QUERIES LADEN (vorgefertigte Datei)
 # =====================================================
 
@@ -408,12 +413,20 @@ print("Lade vorgefertigte Queries...")
 
 queries = {}
 with open(QUERIES_PATH, "r", encoding="utf-8") as f:
-    for line in f:
+    for line_no, line in enumerate(f, 1):
         line = line.strip()
         if not line:
             continue
-        rec = json.loads(line)
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as e:
+            sys.exit(f"FEHLER: Ungültige JSON-Zeile {line_no} in {QUERIES_PATH}: {e}")
+        if "_id" not in rec or "text" not in rec:
+            sys.exit(f"FEHLER: Zeile {line_no} in {QUERIES_PATH} fehlt '_id' oder 'text': {rec}")
         queries[rec["_id"]] = rec["text"]
+
+if not queries:
+    sys.exit(f"FEHLER: Keine Queries in {QUERIES_PATH} gefunden.")
 
 print(f"Queries geladen: {len(queries)}")
 
@@ -421,18 +434,13 @@ print(f"Queries geladen: {len(queries)}")
 # QUERY-INDEX (Keywords + Orts-Erkennung pro Query)
 # =====================================================
 
-# Alle bekannten Orte/Bundesländer aus dem Corpus, um sie im Query-Freitext
-# wiederzufinden (Freitext nennt z.B. "in Hamburg" oder "im Umkreis Rostock").
 ALL_ORTE = {p["ort"].lower() for p in processed if p["ort"]}
 ALL_BUNDESLAENDER = {p["bundesland"].lower() for p in processed if p["bundesland"]}
 
 def extract_query_keywords(text, n=25):
-    """Gleiche Stoppwort-/Längenlogik wie bei den Stellenbeschreibungen,
-    aber mit mehr erlaubten Treffern, da Profil-Queries sehr lang sind."""
     return extract_keywords(text, n=n)
 
 def extract_query_locations(text):
-    """Findet im Freitext erwähnte Orte/Bundesländer aus dem Corpus."""
     text_lower = text.lower()
     found_orte = {o for o in ALL_ORTE if o and re.search(rf"\b{re.escape(o)}\b", text_lower)}
     found_bl   = {b for b in ALL_BUNDESLAENDER if b and re.search(rf"\b{re.escape(b)}\b", text_lower)}
@@ -453,9 +461,6 @@ for qid, text in queries.items():
 # =====================================================
 
 def job_keyword_set(p):
-    """Alle inhaltlichen Schlagwörter einer Stelle: Titel, Aufgabenbereich,
-    Fachrichtung und Beschreibungs-Keywords, jeweils kleingeschrieben und
-    in Einzelwörter zerlegt."""
     words = set()
     for kw in p["desc_kws"]:
         words.add(kw.lower())
@@ -472,15 +477,24 @@ def job_keyword_set(p):
             words.add(w.lower())
     return words
 
-
-# Job-Keyword-Sets einmal vorab berechnen (Performance)
 for p in processed:
     p["job_kw_set"] = job_keyword_set(p)
 
 
 def relevance(qinfo, p):
-    """Bewertet, wie gut eine Stelle p zu einer Profil-Query qinfo passt.
-    Score 0-3, rein heuristisch über Wort-Overlap und Ortsbezug."""
+    """
+    Bewertet, wie gut eine Stelle p zu einer Profil-Query qinfo passt.
+    Gibt (score, keyword_overlap) zurück:
+      - score (0-3): gekappter Relevanzscore für die Qrels-Datei
+      - keyword_overlap: roher Overlap-Wert, dient als Tie-Breaker
+        beim Sortieren innerhalb eines Scores (siehe unten)
+
+    Wichtig: ein einzelner Keyword-Treffer (overlap == 1) reicht NICHT
+    mehr aus, um Score 1 zu erreichen, da das bei langen Profil-Queries
+    (25 Keywords) praktisch immer durch Zufall passiert wäre und die
+    Qrels stark verrauscht hätte. Der "Bonus"-Punkt für losen thematischen
+    Bezug wird erst ab overlap >= 2 vergeben.
+    """
     keyword_overlap = len(qinfo["keywords"] & p["job_kw_set"])
 
     loc_match = bool(qinfo["orte"] & {p["ort"].lower()}) if p["ort"] else False
@@ -492,7 +506,7 @@ def relevance(qinfo, p):
     elif keyword_overlap >= 3:
         score += 1
 
-    if keyword_overlap >= 1:
+    if keyword_overlap >= 2:
         score += 1
 
     if loc_match:
@@ -500,7 +514,7 @@ def relevance(qinfo, p):
     elif bl_match:
         score += 1
 
-    return min(score, 3)
+    return min(score, 3), keyword_overlap
 
 # =====================================================
 # QRELS GENERIEREN
@@ -512,16 +526,19 @@ qrels = []
 for qid, qinfo in query_index.items():
     scored = []
     for p in processed:
-        score = relevance(qinfo, p)
+        score, overlap = relevance(qinfo, p)
         if score >= MIN_RELEVANCE_SCORE:
-            scored.append((p["_id"], score))
+            scored.append((p["_id"], score, overlap))
 
-    scored.sort(key=lambda x: x[1], reverse=True)
+    # Sortierung: primär nach Score, sekundär nach rohem Keyword-Overlap.
+    # Vorher wurde bei gleichem Score nur über die Lade-Reihenfolge der
+    # Input-Datei entschieden ("Top 15" waren bei Gleichstand zufällig).
+    scored.sort(key=lambda x: (x[1], x[2]), reverse=True)
 
-    for docid, score in scored[:TOP_K_PER_QUERY]:
+    for docid, score, _overlap in scored[:TOP_K_PER_QUERY]:
         qrels.append((qid, docid, score))
 
-    relevant_ids = {d for d, _ in scored}
+    relevant_ids = {d for d, _, _ in scored}
     negative_candidates = [p["_id"] for p in processed if p["_id"] not in relevant_ids]
 
     for neg in random.sample(negative_candidates, min(NEGATIVE_SAMPLES, len(negative_candidates))):
