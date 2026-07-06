@@ -40,6 +40,22 @@ MIN_RELEVANCE_SCORE = 2
 # Anzahl zufälliger Negativ-Beispiele (Score 0) pro Query
 NEGATIVE_SAMPLES = 10
 
+# Verbesserte Schwellwerte für bessere Präzision und Recall
+WEIGHTED_OVERLAP_SCORE_2_STRICT = 18.0
+WEIGHTED_OVERLAP_SCORE_1_LENIENT = 10.0
+
+# Query-Boilerplate Stopwords (spezifische Floskeln, die in Profil-Queries vorkommen)
+QUERY_BOILERPLATE = {
+    "profil","anfrage","suche","gesuche","suchen","sucht","job","jobs",
+    "stelle","stellen","stellenausschreibung","stellenangebot",
+    "interesse","interessiere","interessiert",
+    "umkreis","umschwung","km","kilometer","fahrt","minuten",
+    "wohnung","wohnort","wohnhaft","wohne","wohnen",
+    "bundesland","bundesweit","deutschland","deutschlandweit",
+    "kategorie","ort","bereich","bereichs",
+    "einstiegsamt","einstellung",
+}
+
 # =====================================================
 # MAPPINGS
 # =====================================================
@@ -84,7 +100,25 @@ _WHITESPACE = re.compile(r"\s+")
 SHORT_TECH_TERMS = {
     "java", "sap", "php", "sql", "aws", "itil", "html", "css", "erp",
     "crm", "bi", "ki", "hr", "vpn", "abap", "css3", "html5", "ios",
+    "c++", "react", "node", "devops", "linux", "docker", "azure", "api",
+    "golang", "rust", "scala", "hana", "ssis", "ssas",
 }
+
+# Domain-spezifische Keywords für bessere Job-Kategorisierung
+DOMAIN_KEYWORDS = {
+    "frontend": {"frontend", "ui", "ux", "javascript", "react", "angular", "vue", "typescript", "webentwick"},
+    "backend": {"backend", "api", "database", "microservice", "node", "python", "fullstack"},
+    "devops": {"devops", "kubernetes", "docker", "ci", "cd", "jenkins", "infrastructure", "cloud"},
+    "it_admin": {"systemadministr", "it-admin", "it dienst", "it-dienst", "netzwerk", "sicherheit", "firewall"},
+    "design": {"designer", "design", "grafik", "kommunikations", "art director", "visuell", "branding"},
+    "admin": {"sachbearbeiter", "verwaltung", "administration", "behörde"},
+    "project": {"projekt", "projektmanagement", "koordination", "organisator", "organisierend", "prozess", "prozessorient", "softskills"},
+    "handwerk": {"handwerk", "handwerker", "meister", "mechatroniker", "koch", "gärtner", "bauer"},
+    "ausbildung": {"ausbildung", "auszubild", "duales studium", "studium", "praktikum", "student"},
+}
+
+# Gefährliche Keywords für False-Matches (zu allgemein)
+FALSE_MATCH_KEYWORDS = {"gruppe", "projekt", "entwicklung", "mitarbeiter"}
 
 def strip_html(text):
     text = _HTML_TAG.sub(" ", text)
@@ -476,14 +510,88 @@ for _loc in ALL_ORTE | ALL_BUNDESLAENDER:
     for _w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", _loc):
         LOCATION_TERMS.add(_w.lower())
 
+def _normalize_query_text(text):
+    """
+    Bereinigt Query-Text von häufigen Boilerplate-Elementen.
+    - Entfernt "Profil und Anfrage:" Präfix
+    - Entfernt Locations-Boilerplate wie "Umkreis X km"
+    - Normalisiert zur Fokussierung auf echte Anforderungen
+    """
+    # Entfernt Standard-Präfixe
+    text = re.sub(
+        r"^(?:Profil\s+und\s+Anfrage[:|\-])?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    ).strip()
+    
+    # Entfernt typische Location-Boilerplate
+    text = re.sub(
+        r"\b(?:Umkreis|Umschwung|im\s+Umkreis|in\s+der\s+Nähe)\s+(?:von|um)\s+\d+\s*km\b",
+        "",
+        text,
+        flags=re.IGNORECASE
+    ).strip()
+    
+    # Entfernt "Wohnort STADT" / "wohnhaft in STADT"
+    text = re.sub(
+        r"\b(?:Wohnort|wohnhaft|wohne|wohnen)\s+\w+",
+        "",
+        text,
+        flags=re.IGNORECASE
+    ).strip()
+
+    # Vereinheitlicht häufige Anfrage-Formen, damit Query und Job-Texte
+    # überhaupt auf dieselben Kernbegriffe fallen.
+    replacements = {
+        r"\bausbildungsstellen?\b": "ausbildung",
+        r"\bausbildungsplatz\b": "ausbildung",
+        r"\bsoftskills?\b": "softskills",
+        r"\bprzessorientiert\b": "prozessorientiert",
+        r"\bprojektbasiert\b": "projekt",
+        r"\borganisatorisch\b": "organisator",
+        r"\bmv\b": "mecklenburg-vorpommern",
+    }
+    for pattern, replacement in replacements.items():
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+    
+    return text
+
 def extract_query_keywords(text, n=25):
-    return extract_keywords(text, n=n)
+    """
+    Extrahiert Keywords aus Query mit zusätzlicher Query-spezifischen Bereinigung.
+    """
+    normalized = _normalize_query_text(text)
+    keywords = extract_keywords(normalized, n=n)
+    
+    # Entfernt Query-spezifisches Boilerplate aus den Keywords
+    filtered = [k for k in keywords if k.lower() not in QUERY_BOILERPLATE]
+    
+    return filtered if filtered else keywords
 
 def extract_query_locations(text):
     text_lower = text.lower()
     found_orte = {o for o in ALL_ORTE if o and re.search(rf"\b{re.escape(o)}\b", text_lower)}
     found_bl   = {b for b in ALL_BUNDESLAENDER if b and re.search(rf"\b{re.escape(b)}\b", text_lower)}
+    if re.search(r"\bmv\b", text_lower):
+        found_bl.add("mecklenburg-vorpommern")
     return found_orte, found_bl
+
+
+def detect_domains(text):
+    """
+    Ermittelt grobe fachliche Domänen aus Query-/Job-Texten.
+    Diese Signale helfen gegen generische Fehlmatches wie Designer-Queries
+    auf Brandmeister-Jobs oder IT-Queries auf nicht-technische Ausbildung.
+    """
+    text_lower = text.lower()
+    domains = set()
+    for domain, markers in DOMAIN_KEYWORDS.items():
+        for marker in markers:
+            if re.search(rf"\b{re.escape(marker)}\b", text_lower):
+                domains.add(domain)
+                break
+    return domains
 
 query_index = {}
 for qid, text in queries.items():
@@ -493,6 +601,7 @@ for qid, text in queries.items():
         "keywords": set(k.lower() for k in kws),
         "orte": orte,
         "bundeslaender": bls,
+        "domains": detect_domains(_normalize_query_text(text)),
     }
 
 # =====================================================
@@ -504,28 +613,48 @@ def job_keyword_weights(p):
 
     def add(term, weight):
         term = term.strip().lower()
-        if not term or term in STOPWORDS:
+        if not term or term in STOPWORDS or term in QUERY_BOILERPLATE:
             return
         weights[term] = weights.get(term, 0.0) + weight
 
-    for kw in p["desc_kws"]:
-        add(kw, 1.0)
-    for a in p["aufgaben"]:
-        add(a, 2.0)
-        for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", a):
-            add(w, 2.0)
+    # Titel-Keywords bekommen höheres Gewicht, da sie die Kernaussage sind
     for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", p["title"]):
-        if w.lower() not in STOPWORDS:
-            add(w, 1.0)
+        if w.lower() not in STOPWORDS and w.lower() not in QUERY_BOILERPLATE:
+            add(w, 2.5)
+    
+    # Aufgabenbereiche haben hohe Signifikanz
+    for a in p["aufgaben"]:
+        add(a, 2.5)
+        for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", a):
+            add(w, 1.5)
+    
+    # Fachrichtung ist sehr spezifisch
     if p["fachrichtung"]:
-        add(p["fachrichtung"], 2.0)
+        add(p["fachrichtung"], 2.5)
         for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", p["fachrichtung"]):
-            add(w, 2.0)
+            add(w, 1.5)
+    
+    # Description Keywords weniger gewichtet (viel generisches Zeug darin)
+    for kw in p["desc_kws"]:
+        add(kw, 0.8)
+    
     return weights
 
 for p in processed:
     p["job_kw_weights"] = job_keyword_weights(p)
     p["job_kw_set"] = set(p["job_kw_weights"].keys())
+    p["domains"] = detect_domains(
+        " ".join(
+            [
+                p["raw_title"],
+                p["title"],
+                p["fachrichtung"],
+                p["behoerde"],
+                p["desc_clean"],
+                " ".join(p["aufgaben"]),
+            ]
+        )
+    )
 
 # ── IDF-Gewichtung: seltene (=inhaltstragende) Wörter zählen mehr als ────────
 # generische Wörter, die in fast jeder Stellenausschreibung vorkommen
@@ -540,15 +669,41 @@ for p in processed:
 _N_DOCS = max(len(processed), 1)
 
 def idf(term):
+    """
+    Berechnet die Inverse Document Frequency mit Boost für:
+    - Tech-Begriffe (SHORT_TECH_TERMS): +0.5
+    - Domain-spezifische Keywords: +0.3
+    - Seltene Begriffe (low df): höheres Gewicht
+    """
     df = _DOC_FREQ.get(term, 0)
-    return math.log((_N_DOCS + 1) / (df + 1)) + 1.0
+    base_idf = math.log((_N_DOCS + 1) / (df + 1)) + 1.0
+    
+    # Boost für Tech-Begriffe und Domain-Keywords
+    boost = 0.0
+    if term.lower() in SHORT_TECH_TERMS:
+        boost += 0.5
+    
+    # Check Domain Keywords
+    for domain, keywords in DOMAIN_KEYWORDS.items():
+        if term.lower() in keywords:
+            boost += 0.3
+            break
+    
+    # Penalty für False-Match Keywords
+    if term.lower() in FALSE_MATCH_KEYWORDS:
+        boost -= 0.4
+    
+    return base_idf + boost
 
 
 # Schwellenwerte für die IDF-gewichtete Overlap-Summe. Diese sind heuristisch
 # und sollten anhand der tatsächlichen Score-Verteilung im Corpus kalibriert
 # werden (z.B. Histogramm von weighted_overlap über alle Query/Job-Paare).
-WEIGHTED_OVERLAP_SCORE_2 = 9.0
-WEIGHTED_OVERLAP_SCORE_1 = 4.5
+# ERHÖHT von 9.0 und 4.5 für strengere Matching:
+# - Score 2: stark übereinstimmend (seltene + häufige wichtige Keywords)
+# - Score 1: moderate Übereinstimmung
+WEIGHTED_OVERLAP_SCORE_2 = 15.0
+WEIGHTED_OVERLAP_SCORE_1 = 8.0
 
 
 def relevance(qinfo, p):
@@ -557,21 +712,41 @@ def relevance(qinfo, p):
     Gibt (score, keyword_overlap) zurück:
       - score (0-3): gekappter Relevanzscore für die Qrels-Datei
       - keyword_overlap: roher Overlap-Wert, dient als Tie-Breaker
-        beim Sortieren innerhalb eines Scores (siehe unten)
 
-    Wichtig: ein einzelner Keyword-Treffer (overlap == 1) reicht NICHT
-    mehr aus, um Score 1 zu erreichen, da das bei langen Profil-Queries
-    (25 Keywords) praktisch immer durch Zufall passiert wäre und die
-    Qrels stark verrauscht hätte. Der "Bonus"-Punkt für losen thematischen
-    Bezug wird erst ab overlap >= 2 vergeben.
+    VERBESSERT:
+    - Tech/Domain Keywords werden stärker gewichtet (IDF-Boosts)
+    - False-Match Keywords (zu allgemein) werden bestraft
+    - Nur hochwertige Matches bekommen Score 2/3
+    - Standort-Bonus nur bei textlicher Relevanz >= 1
     """
     shared = qinfo["keywords"] & p["job_kw_set"]
     keyword_overlap = len(shared)
     weighted_overlap = sum(idf(term) * p["job_kw_weights"].get(term, 1.0) for term in shared)
 
+    # Domänen-Match: stärkt echte thematische Treffer und bremst generische
+    # Fehlmatches aus.
+    query_domains = qinfo.get("domains", set())
+    job_domains = p.get("domains", set())
+    shared_domains = query_domains & job_domains
+    if query_domains:
+        if shared_domains:
+            weighted_overlap *= 1.2 + (0.1 * (len(shared_domains) - 1))
+        else:
+            weighted_overlap *= 0.65
+
+    # Bestrafen von False-Match Keywords (wenn nur diese matchen)
+    false_match_count = len(shared & FALSE_MATCH_KEYWORDS)
+    if false_match_count > 0:
+        weighted_overlap *= 0.75
+    if keyword_overlap <= 1 and false_match_count > 0:
+        weighted_overlap *= 0.65  # nochmal stärker abwerten, wenn nur generische Keywords matchen
+    
+    # Standort-Match
     loc_match = bool(qinfo["orte"] & {p["ort"].lower()}) if p["ort"] else False
     bl_match  = bool(qinfo["bundeslaender"] & {p["bundesland"].lower()}) if p["bundesland"] else False
+    location_bonus = 1 if (loc_match or bl_match) else 0
 
+    # Scoring mit erhöhten Schwellwerten für bessere Präzision
     if weighted_overlap >= WEIGHTED_OVERLAP_SCORE_2:
         score = 2
     elif weighted_overlap >= WEIGHTED_OVERLAP_SCORE_1:
@@ -579,10 +754,16 @@ def relevance(qinfo, p):
     else:
         score = 0
 
-    if score > 0 and (loc_match or bl_match):
-        score += 1
+    # Wenn eine Query eine klare Domäne hat, aber der Job keine passende Domäne
+    # signalisiert, lassen wir ihn nicht in die hohe Relevanz rutschen.
+    if query_domains and not shared_domains and score > 0 and keyword_overlap <= 2:
+        score = max(score - 1, 0)
 
-    return min(score, 3), keyword_overlap
+    # Standort-Bonus nur bei hoher textlicher Relevanz (score >= 1)
+    if score >= 1 and location_bonus > 0:
+        score = min(score + location_bonus, 3)
+
+    return score, keyword_overlap
 
 # =====================================================
 # QRELS GENERIEREN
@@ -598,6 +779,37 @@ for qid, qinfo in query_index.items():
         if score >= MIN_RELEVANCE_SCORE:
             scored.append((p["_id"], score, overlap))
 
+    # Wenn die harte Heuristik gar nichts findet, nutzen wir einen weichen
+    # Domänen-Fallback. Das ist vor allem für sehr profilartige Anfragen wie
+    # q038 sinnvoll, bei denen die eigentliche Relevanz eher aus den Softskills
+    # und der Arbeitsweise als aus exakten Keyword-Übereinstimmungen kommt.
+    if not scored and qinfo.get("domains"):
+        fallback = []
+        for p in processed:
+            shared_domains = qinfo["domains"] & p.get("domains", set())
+            if not shared_domains:
+                continue
+
+            shared_keywords = qinfo["keywords"] & p["job_kw_set"]
+            keyword_overlap = len(shared_keywords)
+
+            score = 1
+            if keyword_overlap >= 2:
+                score = 2
+            if keyword_overlap >= 4:
+                score = 3
+
+            loc_match = bool(qinfo["orte"] & {p["ort"].lower()}) if p["ort"] else False
+            bl_match  = bool(qinfo["bundeslaender"] & {p["bundesland"].lower()}) if p["bundesland"] else False
+            if loc_match or bl_match:
+                score = min(score + 1, 3)
+
+            fallback.append((p["_id"], score, keyword_overlap, len(shared_domains)))
+
+        fallback.sort(key=lambda x: (x[1], x[3], x[2]), reverse=True)
+        for docid, score, _overlap, _domain_hits in fallback[:TOP_K_PER_QUERY]:
+            scored.append((docid, score, _overlap))
+
     # Sortierung: primär nach Score, sekundär nach rohem Keyword-Overlap.
     # Vorher wurde bei gleichem Score nur über die Lade-Reihenfolge der
     # Input-Datei entschieden ("Top 15" waren bei Gleichstand zufällig).
@@ -607,10 +819,37 @@ for qid, qinfo in query_index.items():
         qrels.append((qid, docid, score))
 
     relevant_ids = {d for d, _, _ in scored}
-    negative_candidates = [p["_id"] for p in processed if p["_id"] not in relevant_ids]
-
-    for neg in random.sample(negative_candidates, min(NEGATIVE_SAMPLES, len(negative_candidates))):
-        qrels.append((qid, neg, 0))
+    
+    # Verbesserte Negative-Sampling: Vermeidet zu-ähnliche Jobs, die häufig
+    # für mehrere Queries relevant sind (z.B. generische "Ausbildung 2026")
+    # Diese würden das Modell verwirren ("warum ist das für q1 positiv, aber
+    # für q5 negativ?"). Stattdessen bevorzugen wir echte False-Negatives,
+    # die textlich einigermaßen passend wirken, aber nicht relevant sind.
+    negative_candidates = [
+        p["_id"] for p in processed 
+        if p["_id"] not in relevant_ids
+    ]
+    
+    # Gewichte negative Samples: Jobs, die auch seltene Keywords mit der Query
+    # teilen, bekommen höhere Priorität als Sampling-Quelle (besseres Training)
+    if negative_candidates:
+        def similarity_to_query(docid):
+            p = next(x for x in processed if x["_id"] == docid)
+            shared = len(qinfo["keywords"] & p["job_kw_set"])
+            return shared
+        
+        # Sortiere nach Ähnlichkeit (absteigend), bevorzuge schwach-ähnliche
+        sorted_negatives = sorted(
+            negative_candidates, 
+            key=similarity_to_query, 
+            reverse=True
+        )
+        # Nehme aus den Top-Ähnlichen, aber randomisiere noch etwas
+        sample_pool = sorted_negatives[:min(len(sorted_negatives), NEGATIVE_SAMPLES * 5)]
+        sampled = random.sample(sample_pool, min(NEGATIVE_SAMPLES, len(sample_pool)))
+        
+        for neg in sampled:
+            qrels.append((qid, neg, 0))
 
 # =====================================================
 # SAVE
