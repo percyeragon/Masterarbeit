@@ -499,8 +499,15 @@ for qid, text in queries.items():
 # RELEVANZLOGIK: Query (Freitext) ↔ Job (Stelle)
 # =====================================================
 
-def job_keyword_set(p):
-    words = set()
+def job_keyword_weights(p):
+    weights = {}
+
+    def add(term, weight):
+        term = term.strip().lower()
+        if not term or term in STOPWORDS:
+            return
+        weights[term] = weights.get(term, 0.0) + weight
+
     for kw in p["desc_kws"]:
         add(kw, 1.0)
     for a in p["aufgaben"]:
@@ -558,20 +565,19 @@ def relevance(qinfo, p):
     Qrels stark verrauscht hätte. Der "Bonus"-Punkt für losen thematischen
     Bezug wird erst ab overlap >= 2 vergeben.
     """
-    keyword_overlap = len(qinfo["keywords"] & p["job_kw_set"])
+    shared = qinfo["keywords"] & p["job_kw_set"]
+    keyword_overlap = len(shared)
+    weighted_overlap = sum(idf(term) * p["job_kw_weights"].get(term, 1.0) for term in shared)
 
     loc_match = bool(qinfo["orte"] & {p["ort"].lower()}) if p["ort"] else False
     bl_match  = bool(qinfo["bundeslaender"] & {p["bundesland"].lower()}) if p["bundesland"] else False
 
-    # Ein einzelner geteilter Begriff (z.B. ein zufällig übereinstimmendes,
-    # aber generisches Wort) soll eine Stelle nicht allein relevant machen —
-    # außer er ist ein sehr seltener/spezifischer Treffer (z.B. ein exaktes
-    # Fachrichtungs-Wort), der für sich genommen schon aussagekräftig ist.
-    enough_terms = len(shared) >= 2
-    strong_single_hit = max_single >= 6.0
-
-    if keyword_overlap >= 2:
-        score += 1
+    if weighted_overlap >= WEIGHTED_OVERLAP_SCORE_2:
+        score = 2
+    elif weighted_overlap >= WEIGHTED_OVERLAP_SCORE_1:
+        score = 1
+    else:
+        score = 0
 
     if score > 0 and (loc_match or bl_match):
         score += 1
