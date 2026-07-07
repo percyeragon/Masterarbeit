@@ -24,6 +24,8 @@ BASE ?= bm25
 API_MODULE := src.api.rest_service:app
 PORT ?= 8000
 
+TRAIN_XGB_SCRIPT := src.scripts.train_xgb_model
+
 QE_FLAG     := $(if $(QE),--qe,)
 KG_FLAG     := $(if $(KG),--kg,)
 CE_FLAG     := $(if $(CE),--ce,)
@@ -42,7 +44,7 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-mixed natural keyword mixed component grid serve clean
+.PHONY: help setup transform-mixed natural keyword mixed component grid serve train-xgb clean
 
 help:
 	@echo "Targets:"
@@ -54,6 +56,7 @@ help:
 	@echo "  make component DATASET=natural BASE=bm25 [QE=1] [KG=1] [CE=1] [NORM=1] [TAG=...] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make grid DATASET=natural [BASES=\"bm25 dense\"] [SKIP_QE=1] [SKIP_KG=1] [SKIP_CE=1] [NORM=1] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make serve [PORT=8080]"
+	@echo "  make train-xgb"
 	@echo "  make clean"
 
 # =====================================================
@@ -128,6 +131,14 @@ grid:
 #   make serve PORT=8080
 serve:
 	$(PYTHON) -m uvicorn $(API_MODULE) --reload --port $(PORT)
+
+# =====================================================
+# XGB MODEL TRAINING (einmalig, offline)
+# =====================================================
+# Trainiert das XGB-Fusion-Modell und speichert es unter models/xgb_fusion.json.
+# Muss einmal ausgeführt werden, bevor base=xgb im REST-Service funktioniert.
+train-xgb:
+	$(PYTHON) -m $(TRAIN_XGB_SCRIPT)
 
 # =====================================================
 # CLEAN

@@ -1,10 +1,7 @@
 import xgboost as xgb
 
-
 class XGBFusionModel:
-
     def __init__(self):
-
         self.model = xgb.XGBRanker(
             objective="rank:pairwise",
             learning_rate=0.05,
@@ -18,13 +15,15 @@ class XGBFusionModel:
         )
 
     def train(self, X, y, group):
-
-        self.model.fit(
-            X,
-            y,
-            group=group,
-            verbose=True
-        )
+        self.model.fit(X, y, group=group, verbose=True)
 
     def predict(self, X):
         return self.model.predict(X)
+
+    def save(self, path):
+        """Speichert das trainierte Modell (JSON-Format, xgboost-nativ)."""
+        self.model.save_model(str(path))
+
+    def load(self, path):
+        """Lädt ein zuvor trainiertes Modell aus dem angegebenen Pfad."""
+        self.model.load_model(str(path))
