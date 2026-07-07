@@ -73,6 +73,7 @@ DATASET_DIR = Path("data/processed/jobs_interamt_expert")
 CORPUS_PATH = DATASET_DIR / "corpus.jsonl"
 XGB_MODEL_PATH = Path("models/xgb_fusion.json")
 DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
+SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
 
 # ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
 # passen. Falls die Felder dort anders heißen oder noch nicht existieren,
@@ -328,7 +329,7 @@ def startup_event():
     PC.query_expander = QueryExpander(bm25=PC.bm25, corpus=PC.corpus, doc_ids=PC.bm25.doc_ids)
 
     logger.info("Initialisiere KG Reranker ...")
-    kg = SemanticSkillKG(PC.corpus)
+    kg = SemanticSkillKG(PC.corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
     PC.kg_reranker = KGReranker(PC.corpus, kg)
 
     logger.info("Initialisiere Cross-Encoder Reranker ...")

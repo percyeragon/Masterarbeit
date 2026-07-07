@@ -1,5 +1,10 @@
 from sentence_transformers import SentenceTransformer
 import numpy as np
+import os
+import json
+import pickle
+from pathlib import Path
+from typing import Optional
 from collections import defaultdict
 from tqdm.auto import tqdm
 import re
@@ -23,6 +28,7 @@ class SemanticSkillKG:
         ann_backend="auto",       # "faiss", "exact", or "auto" (faiss if available & vocab large)
         ann_top_k=50,             # neighbors per term to retrieve from the ANN index
         ann_threshold_vocab=8000  # above this vocab size, "auto" switches to faiss if installed
+        , cache_dir: Optional[str] = None, force_rebuild: bool = False
     ):
         self.model = SentenceTransformer(model_name)
 
@@ -48,7 +54,103 @@ class SemanticSkillKG:
         self.job_ids = []
         self.job_matrix = None          # (n_jobs, dim)
 
-        self._build(corpus)
+        # cache directory (optional)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+
+        # try to load from cache if available and not forcing rebuild
+        loaded = False
+        if self.cache_dir and not force_rebuild:
+            try:
+                loaded = self._try_load_cache(corpus)
+            except Exception:
+                loaded = False
+
+        if not loaded:
+            self._build(corpus)
+            if self.cache_dir:
+                try:
+                    self._save_cache()
+                except Exception:
+                    pass
+
+    def _try_load_cache(self, corpus) -> bool:
+        """Attempt to load cached artifacts. Returns True if successful and compatible."""
+        cd = self.cache_dir
+        if not cd.exists() or not cd.is_dir():
+            return False
+
+        # required files
+        required = [
+            cd / "jobs.json",
+            cd / "job_terms.json",
+            cd / "term_vocab.json",
+            cd / "term_matrix.npy",
+            cd / "term_index.json",
+            cd / "term_graph.pkl",
+            cd / "job_ids.json",
+            cd / "job_matrix.npy",
+        ]
+        if not all(p.exists() for p in required):
+            return False
+
+        # load
+        with open(cd / "jobs.json", "r", encoding="utf-8") as f:
+            self.jobs = json.load(f)
+
+        with open(cd / "job_terms.json", "r", encoding="utf-8") as f:
+            jt = json.load(f)
+            # convert lists back to sets
+            self.job_terms = defaultdict(set, {k: set(v) for k, v in jt.items()})
+
+        with open(cd / "term_vocab.json", "r", encoding="utf-8") as f:
+            self.term_vocab = json.load(f)
+
+        self.term_index = json.loads((cd / "term_index.json").read_text(encoding="utf-8"))
+
+        self.term_matrix = np.load(cd / "term_matrix.npy").astype(np.float32)
+
+        with open(cd / "term_graph.pkl", "rb") as f:
+            self.term_graph = pickle.load(f)
+
+        with open(cd / "job_ids.json", "r", encoding="utf-8") as f:
+            self.job_ids = json.load(f)
+
+        self.job_matrix = np.load(cd / "job_matrix.npy").astype(np.float32)
+
+        # sanity: corpus keys must match cached jobs keys
+        if set(corpus.keys()) != set(self.jobs.keys()):
+            return False
+
+        return True
+
+    def _save_cache(self):
+        cd = self.cache_dir
+        cd.mkdir(parents=True, exist_ok=True)
+
+        with open(cd / "jobs.json", "w", encoding="utf-8") as f:
+            json.dump(self.jobs, f, ensure_ascii=False)
+
+        # convert sets to lists for json
+        jt = {k: list(v) for k, v in self.job_terms.items()}
+        with open(cd / "job_terms.json", "w", encoding="utf-8") as f:
+            json.dump(jt, f, ensure_ascii=False)
+
+        with open(cd / "term_vocab.json", "w", encoding="utf-8") as f:
+            json.dump(self.term_vocab, f, ensure_ascii=False)
+
+        (cd / "term_matrix.npy").write_bytes(self.term_matrix.tobytes())
+        # but numpy.save is safer for shape info
+        np.save(cd / "term_matrix.npy", self.term_matrix)
+
+        (cd / "term_index.json").write_text(json.dumps(self.term_index, ensure_ascii=False), encoding="utf-8")
+
+        with open(cd / "term_graph.pkl", "wb") as f:
+            pickle.dump(self.term_graph, f)
+
+        with open(cd / "job_ids.json", "w", encoding="utf-8") as f:
+            json.dump(self.job_ids, f, ensure_ascii=False)
+
+        np.save(cd / "job_matrix.npy", self.job_matrix)
 
     # -------------------------------------------------
     # 1. TERM EXTRACTION (NO LABELS AVAILABLE)
