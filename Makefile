@@ -20,6 +20,10 @@ SIZE ?= full
 DATASET ?= natural
 BASE ?= bm25
 
+# REST Service
+API_MODULE := src.api.rest_service:app
+PORT ?= 8000
+
 QE_FLAG     := $(if $(QE),--qe,)
 KG_FLAG     := $(if $(KG),--kg,)
 CE_FLAG     := $(if $(CE),--ce,)
@@ -38,7 +42,7 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-mixed natural keyword mixed component grid clean
+.PHONY: help setup transform-mixed natural keyword mixed component grid serve clean
 
 help:
 	@echo "Targets:"
@@ -49,6 +53,7 @@ help:
 	@echo "  make mixed SIZE=1000"
 	@echo "  make component DATASET=natural BASE=bm25 [QE=1] [KG=1] [CE=1] [NORM=1] [TAG=...] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make grid DATASET=natural [BASES=\"bm25 dense\"] [SKIP_QE=1] [SKIP_KG=1] [SKIP_CE=1] [NORM=1] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
+	@echo "  make serve [PORT=8080]"
 	@echo "  make clean"
 
 # =====================================================
@@ -114,6 +119,15 @@ grid:
 	$(PYTHON) -m $(RUN_GRID_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_interamt_$(DATASET) \
 		$(BASES_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
+
+# =====================================================
+# REST SERVICE
+# =====================================================
+# Beispiele:
+#   make serve
+#   make serve PORT=8080
+serve:
+	$(PYTHON) -m uvicorn $(API_MODULE) --reload --port $(PORT)
 
 # =====================================================
 # CLEAN
