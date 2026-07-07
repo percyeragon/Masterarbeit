@@ -402,7 +402,9 @@ def search(req: SearchRequest):
     # ComponentPipeline.search() das Argument noch nicht kennt, dort
     # `allowed_ids: Optional[set] = None` ergänzen und in BM25Retriever /
     # DenseRetriever jeweils berücksichtigen (siehe Chat-Erklärung).
-    raw_results = pipeline.search(req.query, top_k=req.top_k, allowed_ids=allowed_ids)
+    raw_results = pipeline.search(
+        req.query, k=req.top_k, allowed_ids=allowed_ids, return_scores=True
+    )
 
     results = [
         SearchResultItem(

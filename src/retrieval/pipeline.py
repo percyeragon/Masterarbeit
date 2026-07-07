@@ -182,11 +182,19 @@ class ComponentPipeline:
             parts.append("ce")
         return "+".join(parts)
 
-    def search(self, query, k=10):
+    def search(self, query, k=10, allowed_ids=None, return_scores=False):
 
         q = self.qe.expand(query) if self.qe else query
 
-        scores = self.scorer.get_candidate_scores(q, self.candidate_k)
+        # Bei aktivem Filter brauchen wir genug Kandidaten, damit nach dem
+        # Filtern noch sinnvoll viele übrig bleiben -> gesamten Korpus abfragen
+        # statt nur candidate_k.
+        effective_k = len(self.corpus) if allowed_ids is not None else self.candidate_k
+
+        scores = self.scorer.get_candidate_scores(q, effective_k)
+
+        if allowed_ids is not None:
+            scores = {doc_id: s for doc_id, s in scores.items() if doc_id in allowed_ids}
 
         if self.kg:
             if self.normalize_before_kg:
@@ -200,11 +208,17 @@ class ComponentPipeline:
 
         if self.ce:
             candidates = [doc for doc, _ in ranked[: self.candidate_k]]
-            return self.ce.rerank(
+            ce_results = self.ce.rerank(
                 query=q,
                 corpus=self.corpus,
                 doc_ids=candidates,
                 top_k=k,
             )
+            if return_scores:
+                return ce_results
+            return [doc for doc, _ in ce_results]
+
+        if return_scores:
+            return ranked[:k]
 
         return [doc for doc, _ in ranked[:k]]
