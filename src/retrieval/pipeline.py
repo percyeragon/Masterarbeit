@@ -107,34 +107,29 @@ class XGBScorer:
 
     def __init__(self, xgb_fusion_retriever):
         self.xgb = xgb_fusion_retriever
-
+        
     def get_candidate_scores(self, query, k=50):
-        import numpy as np
+            import numpy as np
 
-        bm25_res = dict(
-            self.xgb.bm25.search_with_scores(query, self.xgb.candidate_k)
-        )
-        dense_res = dict(
-            self.xgb.dense.search_with_scores(query, self.xgb.candidate_k)
-        )
+            bm25_res = dict(self.xgb.bm25.search_with_scores(query, k))
+            dense_res = dict(self.xgb.dense.search_with_scores(query, k))
 
-        docs = list(set(bm25_res) | set(dense_res))
+            docs = list(set(bm25_res) | set(dense_res))
 
-        X = []
-        for doc_id in docs:
-            features = self.xgb.fe.extract(
-                query,
-                doc_id,
-                bm25_res.get(doc_id, 0.0),
-                dense_res.get(doc_id, 0.0),
-            )
-            X.append(features)
+            X = []
+            for doc_id in docs:
+                features = self.xgb.fe.extract(
+                    query,
+                    doc_id,
+                    bm25_res.get(doc_id, 0.0),
+                    dense_res.get(doc_id, 0.0),
+                )
+                X.append(features)
 
-        X = np.array(X)
-        scores = self.xgb.model.predict(X)
+            X = np.array(X)
+            scores = self.xgb.model.predict(X)
 
-        return dict(zip(docs, scores))
-
+            return dict(zip(docs, scores))
 
 # =====================================================
 # PIPELINE

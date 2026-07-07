@@ -59,6 +59,7 @@ from src.retrieval.pipeline import (
     XGBScorer,
     ComponentPipeline,
 )
+from src.rerank.xgb_fusion import XGBFusionModel
 
 logger = logging.getLogger("rest_service")
 logging.basicConfig(level=logging.INFO)
@@ -70,6 +71,8 @@ logging.basicConfig(level=logging.INFO)
 
 DATASET_DIR = Path("data/processed/jobs_interamt_expert")
 CORPUS_PATH = DATASET_DIR / "corpus.jsonl"
+XGB_MODEL_PATH = Path("models/xgb_fusion.json")
+DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
 
 # ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
 # passen. Falls die Felder dort anders heißen oder noch nicht existieren,
@@ -319,7 +322,7 @@ def startup_event():
     PC.bm25 = BM25Retriever(PC.corpus)
 
     logger.info("Initialisiere Dense Retriever ...")
-    PC.dense = DenseRetriever(PC.corpus)
+    PC.dense = DenseRetriever(PC.corpus, cache_path=DENSE_CACHE_PATH)
 
     logger.info("Initialisiere Query Expansion ...")
     PC.query_expander = QueryExpander(bm25=PC.bm25, corpus=PC.corpus, doc_ids=PC.bm25.doc_ids)
@@ -336,10 +339,21 @@ def startup_event():
         bm25_retriever=PC.bm25, dense_retriever=PC.dense, alpha=0.2
     )
 
-    # XGB-Retriever wird bewusst NICHT beim Start trainiert (teuer, braucht Training
-    # gegen Qrels). Falls benötigt, hier ein bereits trainiertes Modell laden:
-    # PC.xgb_retriever = XGBFusionRetriever(bm25=PC.bm25, dense=PC.dense, model=<geladenes Modell>, corpus=PC.corpus)
-    PC.xgb_retriever = None
+    # XGB-Retriever: nur aktivieren, wenn ein trainiertes Modell vorliegt
+    # (Training passiert offline, z.B. via scripts/train_xgb_model.py).
+    if XGB_MODEL_PATH.exists():
+        logger.info("Lade trainiertes XGB-Modell aus %s ...", XGB_MODEL_PATH)
+        trained_model = XGBFusionModel()
+        trained_model.load(XGB_MODEL_PATH)
+        PC.xgb_retriever = XGBFusionRetriever(
+            bm25=PC.bm25, dense=PC.dense, model=trained_model, corpus=PC.corpus
+        )
+    else:
+        logger.warning(
+            "Kein trainiertes XGB-Modell unter %s gefunden — base='xgb' bleibt deaktiviert.",
+            XGB_MODEL_PATH,
+        )
+        PC.xgb_retriever = None
 
     logger.info("Baue Geo-Cache für Distanzfilter ...")
     PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo = build_doc_geo_cache(PC.corpus)
@@ -396,12 +410,8 @@ def search(req: SearchRequest):
         normalize_before_kg=req.normalize_scores,
     )
 
-    # HINWEIS: pipeline.search() muss allowed_ids entgegennehmen und an den
-    # jeweiligen Scorer/Retriever (BM25/Dense/...) durchreichen, damit das
-    # Pre-Filtering VOR dem Scoring greift. Falls dein aktuelles
-    # ComponentPipeline.search() das Argument noch nicht kennt, dort
-    # `allowed_ids: Optional[set] = None` ergänzen und in BM25Retriever /
-    # DenseRetriever jeweils berücksichtigen (siehe Chat-Erklärung).
+    # Setzt voraus, dass ComponentPipeline.search() um die Parameter
+    # allowed_ids und return_scores erweitert wurde (siehe pipeline.py).
     raw_results = pipeline.search(
         req.query, k=req.top_k, allowed_ids=allowed_ids, return_scores=True
     )
