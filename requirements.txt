@@ -52,3 +52,10 @@ pyyaml>=6.0
 # =========================
 ipykernel>=6.29
 xgboost>=2.0.0
+
+# =========================
+# REST SERVICE
+# =========================
+fastapi>=0.111
+uvicorn[standard]>=0.29
+pgeocode>=0.4.1
