@@ -1,3 +1,4 @@
+import logging
 from sentence_transformers import SentenceTransformer
 import numpy as np
 import os
@@ -14,6 +15,8 @@ try:
     _FAISS_AVAILABLE = True
 except ImportError:
     _FAISS_AVAILABLE = False
+
+logger = logging.getLogger(__name__)
 
 
 class SemanticSkillKG:
@@ -62,21 +65,35 @@ class SemanticSkillKG:
         if self.cache_dir and not force_rebuild:
             try:
                 loaded = self._try_load_cache(corpus)
+                if not loaded:
+                    logger.warning(
+                        "KG-Cache unter %s nicht nutzbar (siehe vorherige Log-Zeile für Grund) — baue neu.",
+                        self.cache_dir,
+                    )
+                else:
+                    logger.info("KG-Cache erfolgreich geladen aus %s (%d Dokumente).", self.cache_dir, len(self.jobs))
             except Exception:
+                logger.exception(
+                    "Unerwarteter Fehler beim Laden des KG-Cache unter %s — baue neu.", self.cache_dir
+                )
                 loaded = False
+        elif force_rebuild:
+            logger.info("force_rebuild=True gesetzt — KG-Cache wird ignoriert und neu gebaut.")
 
         if not loaded:
             self._build(corpus)
             if self.cache_dir:
                 try:
                     self._save_cache()
+                    logger.info("KG-Cache gespeichert unter %s.", self.cache_dir)
                 except Exception:
-                    pass
+                    logger.exception("Fehler beim Speichern des KG-Cache unter %s.", self.cache_dir)
 
     def _try_load_cache(self, corpus) -> bool:
         """Attempt to load cached artifacts. Returns True if successful and compatible."""
         cd = self.cache_dir
         if not cd.exists() or not cd.is_dir():
+            logger.info("KG-Cache-Verzeichnis %s existiert nicht — kein Cache vorhanden.", cd)
             return False
 
         # required files
@@ -90,7 +107,9 @@ class SemanticSkillKG:
             cd / "job_ids.json",
             cd / "job_matrix.npy",
         ]
-        if not all(p.exists() for p in required):
+        missing = [p.name for p in required if not p.exists()]
+        if missing:
+            logger.info("KG-Cache unvollständig unter %s, fehlende Dateien: %s", cd, missing)
             return False
 
         # load
@@ -118,7 +137,15 @@ class SemanticSkillKG:
         self.job_matrix = np.load(cd / "job_matrix.npy").astype(np.float32)
 
         # sanity: corpus keys must match cached jobs keys
-        if set(corpus.keys()) != set(self.jobs.keys()):
+        cached_keys = set(self.jobs.keys())
+        current_keys = set(corpus.keys())
+        if current_keys != cached_keys:
+            diff = current_keys ^ cached_keys
+            logger.info(
+                "KG-Cache passt nicht zum aktuellen Korpus (Cache: %d Dokumente, aktuell: %d Dokumente, "
+                "Differenz: %d IDs, z.B. %s) — verwerfe Cache.",
+                len(cached_keys), len(current_keys), len(diff), list(diff)[:5],
+            )
             return False
 
         return True
@@ -138,8 +165,6 @@ class SemanticSkillKG:
         with open(cd / "term_vocab.json", "w", encoding="utf-8") as f:
             json.dump(self.term_vocab, f, ensure_ascii=False)
 
-        (cd / "term_matrix.npy").write_bytes(self.term_matrix.tobytes())
-        # but numpy.save is safer for shape info
         np.save(cd / "term_matrix.npy", self.term_matrix)
 
         (cd / "term_index.json").write_text(json.dumps(self.term_index, ensure_ascii=False), encoding="utf-8")

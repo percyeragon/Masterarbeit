@@ -34,11 +34,12 @@ class DenseRetriever:
             self.texts,
             batch_size=64,
             convert_to_numpy=True,
-            normalize_embeddings=True,  # ersetzt separates faiss.normalize_L2
+            normalize_embeddings=True,
             show_progress_bar=True
         )
 
         if cache_path:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)  # <-- Fix
             np.save(cache_path, embeddings)
             print(f"Embeddings cached at {cache_path}")
 
