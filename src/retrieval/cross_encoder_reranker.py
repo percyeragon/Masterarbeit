@@ -56,7 +56,10 @@ class CrossEncoderReranker:
             reverse=True
         )
 
-        return [doc_id for doc_id, _ in ranked[:top_k]]
+        # WICHTIG: (doc_id, score)-Tupel zurückgeben, nicht nur doc_id.
+        # ComponentPipeline.search() erwartet dieses Format sowohl für
+        # return_scores=True als auch beim Entpacken via `for doc, _ in ce_results`.
+        return ranked[:top_k]
 
     def clear_cache(self):
         self._cache.clear()
