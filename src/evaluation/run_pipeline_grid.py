@@ -44,6 +44,18 @@ from src.evaluation.plots import plot_metrics, plot_delta_effects, plot_heatmap,
 
 ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
 
+# =====================================================
+# CACHE-PFADE (konsistent zu rest_service.py)
+# =====================================================
+# Alle Modell-/Embedding-Caches leben unter models/. Das Verzeichnis wird
+# in main() einmalig sichergestellt, bevor DenseRetriever/SemanticSkillKG
+# etc. instanziiert werden -- das behebt den FileNotFoundError beim
+# np.save() von dense_embeddings.npy, falls models/ noch nicht existiert.
+MODELS_DIR = Path("models")
+XGB_MODEL_PATH = MODELS_DIR / "xgb_fusion.json"
+DENSE_CACHE_PATH = MODELS_DIR / "dense_embeddings.npy"
+SEMANTIC_KG_CACHE_DIR = MODELS_DIR / "semantic_skill_cache"
+
 
 # =====================================================
 # DATA LOADING
@@ -123,10 +135,21 @@ def main():
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--candidate-k", type=int, default=50)
     parser.add_argument("--alpha", type=float, default=0.2)
+    parser.add_argument(
+        "--use-cached-xgb",
+        action="store_true",
+        help="Falls gesetzt und XGB_MODEL_PATH existiert, wird das bereits "
+             "trainierte XGB-Modell geladen statt neu zu trainieren.",
+    )
 
     args = parser.parse_args()
 
     dataset_path = Path(args.dataset)
+
+    # Modell-/Embedding-Cache-Verzeichnis sicherstellen (behebt
+    # FileNotFoundError beim np.save() von dense_embeddings.npy etc.)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    SEMANTIC_KG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     print("Loading data...")
     corpus = load_jsonl(dataset_path / "corpus.jsonl")
@@ -142,7 +165,8 @@ def main():
     print("Initializing BM25...")
     bm25 = BM25Retriever(corpus)
 
-    dense = DenseRetriever(corpus) if needs_dense else None
+    print("Initializing Dense Retriever (cache:", DENSE_CACHE_PATH, ")...")
+    dense = DenseRetriever(corpus, cache_path=DENSE_CACHE_PATH) if needs_dense else None
 
     query_expander = None
     if not args.skip_qe:
@@ -151,7 +175,9 @@ def main():
             corpus=corpus,
             doc_ids=bm25.doc_ids
         )
-    kg = SemanticSkillKG(corpus)
+
+    print("Initializing Semantic Skill KG (cache:", SEMANTIC_KG_CACHE_DIR, ")...")
+    kg = SemanticSkillKG(corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
     kg_reranker = KGReranker(corpus, kg) if not args.skip_kg else None
     ce_reranker = CrossEncoderReranker() if not args.skip_ce else None
 
@@ -165,17 +191,25 @@ def main():
 
     xgb_retriever = None
     if "xgb" in args.bases:
-        print("Training XGB...")
-        builder = LTRDatasetBuilder(
-            bm25=bm25,
-            dense=dense,
-            corpus=corpus,
-            qrels=qrels
-        )
-        X, y, group = builder.build(queries, candidate_k=50)
-
         model = XGBFusionModel()
-        model.train(X, y, group=group)
+
+        if args.use_cached_xgb and XGB_MODEL_PATH.exists():
+            print(f"Loading cached XGB model from {XGB_MODEL_PATH} ...")
+            model.load(XGB_MODEL_PATH)
+        else:
+            print("Training XGB...")
+            builder = LTRDatasetBuilder(
+                bm25=bm25,
+                dense=dense,
+                corpus=corpus,
+                qrels=qrels
+            )
+            X, y, group = builder.build(queries, candidate_k=50)
+
+            model.train(X, y, group=group)
+
+            print(f"Saving XGB model to {XGB_MODEL_PATH} ...")
+            model.save(XGB_MODEL_PATH)
 
         xgb_retriever = XGBFusionRetriever(
             bm25=bm25,
