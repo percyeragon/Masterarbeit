@@ -11,6 +11,14 @@ wird anhand von PLZ/Ort + Radius, Dienstverhältnis, Bereich,
 Beschäftigungsdauer, Dienstort und Teilzeit/Vollzeit eingeschränkt,
 bevor BM25/Dense/etc. überhaupt scoren.
 
+NEU: /admin/reload Endpoint, um den Korpus (und alle davon abgeleiteten
+Komponenten) zur Laufzeit zu aktualisieren, ohne den Prozess neu zu
+starten. Die neue Pipeline wird komplett in einem separaten Objekt
+aufgebaut ("Double Buffering") und erst danach atomar eingehängt, damit
+laufende /search-Requests währenddessen nie einen halb-aktualisierten
+Zustand sehen. DenseRetriever nutzt dabei intern einen inkrementellen
+Embedding-Cache (nur neue/geänderte Dokumente werden neu encodiert).
+
 Start:
     uvicorn rest_service:app --reload --port 8000
 
@@ -30,12 +38,46 @@ Beispiel-Request:
             "dienstverhaeltnis": ["Beamter", "Angestellter"]
         }
     }
+
+Beispiel-Request (Reload nach Korpus-Update):
+    POST /admin/reload
+    -> liest corpus.jsonl neu ein, encodiert nur geänderte/neue Docs,
+       baut BM25/FAISS/KG/CE/Alpha/XGB neu auf und tauscht den globalen
+       State atomar aus.
+
+NEU: /evaluate und /evaluate/grid Endpoints. Beide nutzen die bereits
+beim Startup/Reload initialisierten Komponenten (BM25/Dense/KG/CE/QE)
+wieder -- es wird NICHTS davon neu aufgebaut, nur evaluate_model() auf
+Basis von queries.jsonl + qrels/test.tsv (aus demselben DATASET_DIR)
+ausgeführt. Das entspricht fachlich run_pipeline_grid.py, nur eben ohne
+den teuren Re-Init aller Retriever bei jedem Aufruf.
+
+Beispiel-Request (einzelne Kombination):
+    POST /evaluate
+    {
+        "base": "rrf",
+        "use_qe": true,
+        "use_kg": false,
+        "use_ce": true,
+        "k": 10,
+        "candidate_k": 50
+    }
+
+Beispiel-Request (mehrere Kombinationen, wie im Grid-Skript):
+    POST /evaluate/grid
+    {
+        "bases": ["bm25", "rrf", "alpha"],
+        "k": 10
+    }
 """
 
+import itertools
 import json
 import logging
+import threading
+import time
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import numpy as np
 import pgeocode
@@ -60,6 +102,7 @@ from src.retrieval.pipeline import (
     ComponentPipeline,
 )
 from src.rerank.xgb_fusion import XGBFusionModel
+from src.evaluation.evaluators import evaluate_model
 
 logger = logging.getLogger("rest_service")
 logging.basicConfig(level=logging.INFO)
@@ -71,6 +114,8 @@ logging.basicConfig(level=logging.INFO)
 
 DATASET_DIR = Path("data/processed/jobs_interamt_expert")
 CORPUS_PATH = DATASET_DIR / "corpus.jsonl"
+QUERIES_PATH = DATASET_DIR / "queries.jsonl"
+QRELS_PATH = DATASET_DIR / "qrels" / "test.tsv"
 XGB_MODEL_PATH = Path("models/xgb_fusion.json")
 DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
 SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
@@ -127,6 +172,51 @@ class SearchResponse(BaseModel):
     base: str
     num_candidates_after_filter: Optional[int] = None
     results: List[SearchResultItem]
+
+
+class ReloadResponse(BaseModel):
+    status: str
+    num_documents: int
+    duration_seconds: float
+
+
+class EvaluateRequest(BaseModel):
+    base: Literal["bm25", "dense", "rrf", "alpha", "xgb"] = "bm25"
+    use_qe: bool = False
+    use_kg: bool = False
+    use_ce: bool = False
+    k: int = 10
+    candidate_k: int = 50
+    normalize_scores: bool = False
+
+
+class EvaluateResponse(BaseModel):
+    model: str
+    num_queries: int
+    metrics: Dict[str, float]
+
+
+class EvaluateGridRequest(BaseModel):
+    bases: List[Literal["bm25", "dense", "rrf", "alpha", "xgb"]] = Field(
+        default_factory=lambda: ["bm25", "dense", "rrf", "alpha"]
+    )
+    skip_qe: bool = False
+    skip_kg: bool = False
+    skip_ce: bool = False
+    k: int = 10
+    candidate_k: int = 50
+    normalize_scores: bool = False
+
+
+class EvaluateGridResultItem(BaseModel):
+    model: str
+    metrics: Dict[str, float]
+
+
+class EvaluateGridResponse(BaseModel):
+    num_queries: int
+    num_combinations: int
+    results: List[EvaluateGridResultItem]
 
 
 # =====================================================
@@ -256,6 +346,8 @@ def get_allowed_doc_ids(
 
 class PipelineComponents:
     corpus: dict = {}
+    queries: dict = {}
+    qrels: dict = {}
     bm25: Optional[BM25Retriever] = None
     dense: Optional[DenseRetriever] = None
     alpha_retriever: Optional[HybridFusionRetriever] = None
@@ -270,6 +362,10 @@ class PipelineComponents:
 
 PC = PipelineComponents()
 
+# Schützt build_pipeline_components() davor, dass zwei Reloads
+# gleichzeitig laufen (z.B. wenn versehentlich zweimal getriggert wird).
+_reload_lock = threading.Lock()
+
 
 def load_jsonl(path: Path) -> dict:
     data = {}
@@ -278,6 +374,17 @@ def load_jsonl(path: Path) -> dict:
             item = json.loads(line)
             data[item["_id"]] = item
     return data
+
+
+def load_qrels(path: Path) -> dict:
+    """Erwartet TSV mit Header-Zeile: query-id\tcorpus-id\tscore (BEIR-Format)."""
+    qrels: dict = {}
+    with open(path, "r", encoding="utf-8") as f:
+        next(f)  # Header überspringen
+        for line in f:
+            qid, docid, score = line.strip().split("\t")
+            qrels.setdefault(qid, {})[docid] = float(score)
+    return qrels
 
 
 def build_doc_geo_cache(corpus: dict):
@@ -304,6 +411,93 @@ def build_doc_geo_cache(corpus: dict):
     return np.array(lats), np.array(lons), ids
 
 
+def build_pipeline_components() -> PipelineComponents:
+    """
+    Baut eine komplette, frische PipelineComponents-Instanz auf Basis
+    der aktuellen corpus.jsonl auf. Wird sowohl beim Startup als auch
+    beim /admin/reload verwendet.
+
+    Läuft bewusst auf einem NEUEN Objekt (nicht auf dem globalen PC),
+    damit der bisherige globale State während des kompletten Builds
+    weiter Requests bedienen kann (Double-Buffering). Der Aufrufer
+    tauscht das Ergebnis erst danach atomar in die globale Variable PC.
+    """
+    new_pc = PipelineComponents()
+
+    logger.info("Lade Korpus aus %s ...", CORPUS_PATH)
+    if not CORPUS_PATH.exists():
+        raise RuntimeError(f"Korpus nicht gefunden unter {CORPUS_PATH}")
+    new_pc.corpus = load_jsonl(CORPUS_PATH)
+
+    # Queries/Qrels sind nur für die /evaluate-Endpoints relevant und
+    # rein optional -- falls die Dateien (noch) nicht existieren, bleibt
+    # der Live-Service trotzdem voll funktionsfähig, nur /evaluate liefert
+    # dann einen 503.
+    if QUERIES_PATH.exists() and QRELS_PATH.exists():
+        logger.info("Lade Evaluations-Queries/Qrels aus %s ...", DATASET_DIR)
+        new_pc.queries = load_jsonl(QUERIES_PATH)
+        new_pc.qrels = load_qrels(QRELS_PATH)
+    else:
+        logger.warning(
+            "queries.jsonl oder qrels/test.tsv nicht gefunden unter %s — "
+            "/evaluate-Endpoints bleiben deaktiviert.",
+            DATASET_DIR,
+        )
+        new_pc.queries = {}
+        new_pc.qrels = {}
+
+    logger.info("Initialisiere BM25 ...")
+    new_pc.bm25 = BM25Retriever(new_pc.corpus)
+
+    logger.info("Initialisiere Dense Retriever (inkrementeller Embedding-Cache) ...")
+    # DenseRetriever muss intern per Content-Hash erkennen, welche Docs
+    # neu/geändert/entfernt sind, und nur diese neu encodieren.
+    new_pc.dense = DenseRetriever(new_pc.corpus, cache_path=DENSE_CACHE_PATH)
+
+    logger.info("Initialisiere Query Expansion ...")
+    new_pc.query_expander = QueryExpander(
+        bm25=new_pc.bm25, corpus=new_pc.corpus, doc_ids=new_pc.bm25.doc_ids
+    )
+
+    logger.info("Initialisiere KG Reranker ...")
+    kg = SemanticSkillKG(new_pc.corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
+    new_pc.kg_reranker = KGReranker(new_pc.corpus, kg)
+
+    logger.info("Initialisiere Cross-Encoder Reranker ...")
+    new_pc.ce_reranker = CrossEncoderReranker()
+
+    logger.info("Initialisiere Alpha-Fusion Retriever ...")
+    new_pc.alpha_retriever = HybridFusionRetriever(
+        bm25_retriever=new_pc.bm25, dense_retriever=new_pc.dense, alpha=0.2
+    )
+
+    # XGB-Retriever: nur aktivieren, wenn ein trainiertes Modell vorliegt
+    # (Training passiert offline, z.B. via scripts/train_xgb_model.py).
+    # Ein Korpus-Reload lädt bewusst NICHT automatisch ein neues Modell
+    # neu, sondern nur die aktuell auf Disk liegende Datei -- falls das
+    # XGB-Modell separat neu trainiert wurde, liegt es bereits unter
+    # XGB_MODEL_PATH und wird hier mit aufgenommen.
+    if XGB_MODEL_PATH.exists():
+        logger.info("Lade trainiertes XGB-Modell aus %s ...", XGB_MODEL_PATH)
+        trained_model = XGBFusionModel()
+        trained_model.load(XGB_MODEL_PATH)
+        new_pc.xgb_retriever = XGBFusionRetriever(
+            bm25=new_pc.bm25, dense=new_pc.dense, model=trained_model, corpus=new_pc.corpus
+        )
+    else:
+        logger.warning(
+            "Kein trainiertes XGB-Modell unter %s gefunden — base='xgb' bleibt deaktiviert.",
+            XGB_MODEL_PATH,
+        )
+        new_pc.xgb_retriever = None
+
+    logger.info("Baue Geo-Cache für Distanzfilter ...")
+    new_pc.doc_lats, new_pc.doc_lons, new_pc.doc_ids_with_geo = build_doc_geo_cache(new_pc.corpus)
+
+    logger.info("Pipeline-Build abgeschlossen. %d Dokumente geladen.", len(new_pc.corpus))
+    return new_pc
+
+
 # =====================================================
 # FASTAPI APP
 # =====================================================
@@ -313,53 +507,8 @@ app = FastAPI(title="Interamt Retrieval REST Service", version="1.0.0")
 
 @app.on_event("startup")
 def startup_event():
-    logger.info("Lade Korpus aus %s ...", CORPUS_PATH)
-    if not CORPUS_PATH.exists():
-        raise RuntimeError(f"Korpus nicht gefunden unter {CORPUS_PATH}")
-
-    PC.corpus = load_jsonl(CORPUS_PATH)
-
-    logger.info("Initialisiere BM25 ...")
-    PC.bm25 = BM25Retriever(PC.corpus)
-
-    logger.info("Initialisiere Dense Retriever ...")
-    PC.dense = DenseRetriever(PC.corpus, cache_path=DENSE_CACHE_PATH)
-
-    logger.info("Initialisiere Query Expansion ...")
-    PC.query_expander = QueryExpander(bm25=PC.bm25, corpus=PC.corpus, doc_ids=PC.bm25.doc_ids)
-
-    logger.info("Initialisiere KG Reranker ...")
-    kg = SemanticSkillKG(PC.corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
-    PC.kg_reranker = KGReranker(PC.corpus, kg)
-
-    logger.info("Initialisiere Cross-Encoder Reranker ...")
-    PC.ce_reranker = CrossEncoderReranker()
-
-    logger.info("Initialisiere Alpha-Fusion Retriever ...")
-    PC.alpha_retriever = HybridFusionRetriever(
-        bm25_retriever=PC.bm25, dense_retriever=PC.dense, alpha=0.2
-    )
-
-    # XGB-Retriever: nur aktivieren, wenn ein trainiertes Modell vorliegt
-    # (Training passiert offline, z.B. via scripts/train_xgb_model.py).
-    if XGB_MODEL_PATH.exists():
-        logger.info("Lade trainiertes XGB-Modell aus %s ...", XGB_MODEL_PATH)
-        trained_model = XGBFusionModel()
-        trained_model.load(XGB_MODEL_PATH)
-        PC.xgb_retriever = XGBFusionRetriever(
-            bm25=PC.bm25, dense=PC.dense, model=trained_model, corpus=PC.corpus
-        )
-    else:
-        logger.warning(
-            "Kein trainiertes XGB-Modell unter %s gefunden — base='xgb' bleibt deaktiviert.",
-            XGB_MODEL_PATH,
-        )
-        PC.xgb_retriever = None
-
-    logger.info("Baue Geo-Cache für Distanzfilter ...")
-    PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo = build_doc_geo_cache(PC.corpus)
-
-    logger.info("Startup abgeschlossen. %d Dokumente geladen.", len(PC.corpus))
+    global PC
+    PC = build_pipeline_components()
 
 
 def make_scorer(base: str):
@@ -384,6 +533,155 @@ def make_scorer(base: str):
 @app.get("/health")
 def health():
     return {"status": "ok", "num_documents": len(PC.corpus)}
+
+
+@app.post("/admin/reload", response_model=ReloadResponse)
+def reload_pipeline():
+    """
+    Liest corpus.jsonl neu ein und baut die komplette Pipeline neu auf.
+    DenseRetriever nutzt dabei intern seinen inkrementellen Cache, sodass
+    nur neue/geänderte Dokumente tatsächlich neu encodiert werden.
+
+    Läuft NICHT als Blocking-Operation innerhalb des globalen State: Die
+    neue Pipeline wird komplett separat aufgebaut. Erst nach erfolgreichem
+    Aufbau wird die globale Referenz PC atomar ausgetauscht, sodass
+    laufende /search-Requests währenddessen unbeeinträchtigt weiterlaufen.
+
+    Falls der Build fehlschlägt (z.B. defekte corpus.jsonl), bleibt der
+    bisherige PC unverändert erhalten und ein 500er wird zurückgegeben.
+    """
+    if not _reload_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Ein Reload läuft bereits. Bitte warten, bis dieser abgeschlossen ist.",
+        )
+
+    start = time.monotonic()
+    try:
+        try:
+            new_pc = build_pipeline_components()
+        except Exception as e:
+            logger.exception("Pipeline-Reload fehlgeschlagen, bisheriger Zustand bleibt aktiv.")
+            raise HTTPException(status_code=500, detail=f"Reload fehlgeschlagen: {e}")
+
+        global PC
+        PC = new_pc  # atomarer Referenz-Swap (GIL-geschützt)
+
+        duration = time.monotonic() - start
+        logger.info("Reload abgeschlossen in %.1fs (%d Dokumente).", duration, len(PC.corpus))
+
+        return ReloadResponse(
+            status="reloaded",
+            num_documents=len(PC.corpus),
+            duration_seconds=round(duration, 2),
+        )
+    finally:
+        _reload_lock.release()
+
+
+def _require_eval_data():
+    if not PC.queries or not PC.qrels:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Keine Evaluationsdaten geladen (erwartet unter "
+                f"{QUERIES_PATH} und {QRELS_PATH}). /evaluate ist erst "
+                f"nutzbar, wenn beide Dateien vorhanden sind und die "
+                f"Pipeline (neu) geladen wurde."
+            ),
+        )
+
+
+@app.post("/evaluate", response_model=EvaluateResponse)
+def evaluate(req: EvaluateRequest):
+    """
+    Führt eine einzelne Kombination (base + QE/KG/CE) gegen die im
+    Service bereits geladenen Evaluations-Queries/Qrels aus.
+
+    Wichtig: Es wird NICHTS neu aufgebaut -- BM25/Dense/KG/CE/QE sind
+    dieselben Objekte, die auch /search bedienen. Das entspricht fachlich
+    einer einzelnen Zeile aus run_pipeline_grid.py, nur eben ohne den
+    kompletten Re-Init-Overhead bei jedem Aufruf.
+    """
+    if not PC.corpus:
+        raise HTTPException(status_code=503, detail="Service noch nicht vollständig initialisiert.")
+    _require_eval_data()
+
+    pipeline = ComponentPipeline(
+        scorer=make_scorer(req.base),
+        corpus=PC.corpus,
+        query_expander=PC.query_expander if req.use_qe else None,
+        kg_reranker=PC.kg_reranker if req.use_kg else None,
+        ce_reranker=PC.ce_reranker if req.use_ce else None,
+        candidate_k=req.candidate_k,
+        normalize_before_kg=req.normalize_scores,
+    )
+
+    metrics, _per_query = evaluate_model(
+        pipeline.search, PC.queries, PC.qrels, k=req.k
+    )
+
+    return EvaluateResponse(
+        model=pipeline.name,
+        num_queries=len(PC.queries),
+        metrics=metrics,
+    )
+
+
+@app.post("/evaluate/grid", response_model=EvaluateGridResponse)
+def evaluate_grid(req: EvaluateGridRequest):
+    """
+    Führt mehrere Kombinationen nacheinander aus (analog zu
+    run_pipeline_grid.py), wieder ausschließlich auf den bereits
+    geladenen Komponenten. QE/KG/CE werden -- wo verfügbar -- sowohl
+    mit als auch ohne getestet, außer die jeweilige skip_*-Flag ist
+    gesetzt.
+
+    Achtung: base='xgb' erfordert ein bereits über XGB_MODEL_PATH
+    geladenes Modell (siehe /health bzw. Logs beim Start/Reload).
+    Läuft synchron -- bei vielen Kombinationen und aktivem
+    Cross-Encoder-Reranking kann das mehrere Minuten dauern.
+    """
+    if not PC.corpus:
+        raise HTTPException(status_code=503, detail="Service noch nicht vollständig initialisiert.")
+    _require_eval_data()
+
+    qe_opts = [False] if (req.skip_qe or PC.query_expander is None) else [False, True]
+    kg_opts = [False] if (req.skip_kg or PC.kg_reranker is None) else [False, True]
+    ce_opts = [False] if (req.skip_ce or PC.ce_reranker is None) else [False, True]
+
+    bases = req.bases
+    if "xgb" in bases and PC.xgb_retriever is None:
+        logger.warning("base='xgb' angefragt, aber kein XGB-Modell geladen — wird übersprungen.")
+        bases = [b for b in bases if b != "xgb"]
+
+    combos = list(itertools.product(bases, qe_opts, kg_opts, ce_opts))
+    logger.info("Starte Evaluate-Grid mit %d Kombinationen ...", len(combos))
+
+    results: List[EvaluateGridResultItem] = []
+
+    for base, use_qe, use_kg, use_ce in combos:
+        pipeline = ComponentPipeline(
+            scorer=make_scorer(base),
+            corpus=PC.corpus,
+            query_expander=PC.query_expander if use_qe else None,
+            kg_reranker=PC.kg_reranker if use_kg else None,
+            ce_reranker=PC.ce_reranker if use_ce else None,
+            candidate_k=req.candidate_k,
+            normalize_before_kg=req.normalize_scores,
+        )
+
+        logger.info("-> %s", pipeline.name)
+        metrics, _per_query = evaluate_model(
+            pipeline.search, PC.queries, PC.qrels, k=req.k
+        )
+        results.append(EvaluateGridResultItem(model=pipeline.name, metrics=metrics))
+
+    return EvaluateGridResponse(
+        num_queries=len(PC.queries),
+        num_combinations=len(results),
+        results=results,
+    )
 
 
 @app.post("/search", response_model=SearchResponse)
