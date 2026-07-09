@@ -94,6 +94,7 @@ from src.retrieval.semantic_skill_kg import SemanticSkillKG
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
 from src.retrieval.spell_correction import SpellCorrector
 from src.retrieval.abbreviation_expansion import AbbreviationExpander
+from src.retrieval.spelling_variants import SpellingVariantNormalizer
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -122,6 +123,7 @@ XGB_MODEL_PATH = Path("models/xgb_fusion.json")
 DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
 SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
 ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
+VARIANT_CONFIG_PATH = Path("config/spelling_variants.json")
 
 # ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
 # passen. Falls die Felder dort anders heißen oder noch nicht existieren,
@@ -168,6 +170,10 @@ class SearchRequest(BaseModel):
     expand_abbreviations: bool = Field(
         default=True,
         description="Bekannte Abkürzungen (TVöD, m/w/d, SB, IT, ...) erkennen und ausgeschriebene Form ergänzen",
+    )
+    normalize_spelling_variants: bool = Field(
+        default=True,
+        description="Schreibvarianten (Gender-Formen, ß/ss, Homeoffice/Home-Office, ...) normalisieren",
     )
 
 
@@ -370,7 +376,8 @@ class PipelineComponents:
     kg_reranker: Optional[KGReranker] = None
     ce_reranker: Optional[CrossEncoderReranker] = None
     spell_corrector: Optional[SpellCorrector] = None
-    abbreviation_expander: Optional[AbbreviationExpander] = None  # NEU
+    abbreviation_expander: Optional[AbbreviationExpander] = None
+    variant_normalizer: Optional[SpellingVariantNormalizer] = None
     doc_lats: np.ndarray = np.array([])
     doc_lons: np.ndarray = np.array([])
     doc_ids_with_geo: List[str] = []
@@ -451,7 +458,12 @@ def build_pipeline_components() -> PipelineComponents:
     logger.info("Initialisiere Abkürzungserkennung ...")
     new_pc.abbreviation_expander = AbbreviationExpander(
     custom_path=ABBREVIATION_CONFIG_PATH if ABBREVIATION_CONFIG_PATH.exists() else None
-)
+    )
+
+    logger.info("Initialisiere Schreibweisen-Normalisierung ...")
+    new_pc.variant_normalizer = SpellingVariantNormalizer(
+        custom_path=VARIANT_CONFIG_PATH if VARIANT_CONFIG_PATH.exists() else None
+    )
 
     # Queries/Qrels sind nur für die /evaluate-Endpoints relevant und
     # rein optional -- falls die Dateien (noch) nicht existieren, bleibt
@@ -731,6 +743,16 @@ def search(req: SearchRequest):
             logger.info("Abkürzungen erkannt: '%s' -> '%s'", query_for_retrieval, expanded)
             expanded_query_str = expanded
             query_for_retrieval = expanded
+
+    # --- Schreibvarianten-Normalisierung (nach Abkürzungen, vor Retrieval) ---
+    variants_normalized = False
+    normalized_query_str: Optional[str] = None
+    if req.normalize_spelling_variants and PC.variant_normalizer is not None:
+        normalized, variants_normalized = PC.variant_normalizer.expand_query(query_for_retrieval)
+        if variants_normalized:
+            logger.info("Schreibvarianten normalisiert: '%s' -> '%s'", query_for_retrieval, normalized)
+            normalized_query_str = normalized
+            query_for_retrieval = normalized
 
     # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
     allowed_ids = get_allowed_doc_ids(
