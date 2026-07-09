@@ -93,6 +93,7 @@ from src.retrieval.query_expansion import QueryExpander
 from src.retrieval.semantic_skill_kg import SemanticSkillKG
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
 from src.retrieval.spell_correction import SpellCorrector
+from src.retrieval.abbreviation_expansion import AbbreviationExpander
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -120,6 +121,7 @@ QRELS_PATH = DATASET_DIR / "qrels" / "test.tsv"
 XGB_MODEL_PATH = Path("models/xgb_fusion.json")
 DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
 SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
+ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
 
 # ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
 # passen. Falls die Felder dort anders heißen oder noch nicht existieren,
@@ -163,6 +165,10 @@ class SearchRequest(BaseModel):
     correct_spelling: bool = Field(
         default=True, description="Rechtschreibfehler in der Query vor dem Retrieval automatisch korrigieren"
     )
+    expand_abbreviations: bool = Field(
+        default=True,
+        description="Bekannte Abkürzungen (TVöD, m/w/d, SB, IT, ...) erkennen und ausgeschriebene Form ergänzen",
+    )
 
 
 class SearchResultItem(BaseModel):
@@ -178,6 +184,8 @@ class SearchResponse(BaseModel):
     results: List[SearchResultItem]
     corrected_query: Optional[str] = None
     spelling_corrected: bool = False
+    expanded_query: Optional[str] = None
+    abbreviations_expanded: bool = False
 
 
 class ReloadResponse(BaseModel):
@@ -362,6 +370,7 @@ class PipelineComponents:
     kg_reranker: Optional[KGReranker] = None
     ce_reranker: Optional[CrossEncoderReranker] = None
     spell_corrector: Optional[SpellCorrector] = None
+    abbreviation_expander: Optional[AbbreviationExpander] = None  # NEU
     doc_lats: np.ndarray = np.array([])
     doc_lons: np.ndarray = np.array([])
     doc_ids_with_geo: List[str] = []
@@ -438,6 +447,11 @@ def build_pipeline_components() -> PipelineComponents:
 
     logger.info("Initialisiere Rechtschreibkorrektur ...")
     new_pc.spell_corrector = SpellCorrector(new_pc.corpus)
+
+    logger.info("Initialisiere Abkürzungserkennung ...")
+    new_pc.abbreviation_expander = AbbreviationExpander(
+    custom_path=ABBREVIATION_CONFIG_PATH if ABBREVIATION_CONFIG_PATH.exists() else None
+)
 
     # Queries/Qrels sind nur für die /evaluate-Endpoints relevant und
     # rein optional -- falls die Dateien (noch) nicht existieren, bleibt
@@ -708,6 +722,16 @@ def search(req: SearchRequest):
             logger.info("Rechtschreibkorrektur: '%s' -> '%s'", req.query, corrected_query)
             query_for_retrieval = corrected_query
 
+    # --- Abkürzungserkennung (nach Rechtschreibkorrektur, vor Retrieval) ---
+    abbreviations_expanded = False
+    expanded_query_str: Optional[str] = None
+    if req.expand_abbreviations and PC.abbreviation_expander is not None:
+        expanded, abbreviations_expanded = PC.abbreviation_expander.expand(query_for_retrieval)
+        if abbreviations_expanded:
+            logger.info("Abkürzungen erkannt: '%s' -> '%s'", query_for_retrieval, expanded)
+            expanded_query_str = expanded
+            query_for_retrieval = expanded
+
     # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
     allowed_ids = get_allowed_doc_ids(
         PC.corpus, req.filters, PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo
@@ -722,6 +746,8 @@ def search(req: SearchRequest):
             results=[],
             corrected_query=corrected_query if spelling_corrected else None,
             spelling_corrected=spelling_corrected,
+            expanded_query=expanded_query_str,
+            abbreviations_expanded=abbreviations_expanded,
         )
 
     # --- Pipeline zusammenbauen (BM25 / Dense / RRF / Alpha / XGB + Modifier) ---
@@ -756,4 +782,6 @@ def search(req: SearchRequest):
         results=results,
         corrected_query=corrected_query if spelling_corrected else None,
         spelling_corrected=spelling_corrected,
+        expanded_query=expanded_query_str,
+        abbreviations_expanded=abbreviations_expanded,
     )
