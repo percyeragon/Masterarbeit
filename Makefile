@@ -64,7 +64,7 @@ help:
 # =====================================================
 setup:
 	python3 -m venv .env
-	.env/bin/pip install -r requirements.txt
+	.env/bin/pip install -r requirements.txt --break-system-packages
 
 # =====================================================
 # DATA TRANSFORMATION
