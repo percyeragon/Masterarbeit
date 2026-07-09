@@ -59,3 +59,8 @@ xgboost>=2.0.0
 fastapi>=0.111
 uvicorn[standard]>=0.29
 pgeocode>=0.4.1
+
+# =========================
+# SPELL CORRECTION
+# =========================
+symspellpy>=6.7.7
