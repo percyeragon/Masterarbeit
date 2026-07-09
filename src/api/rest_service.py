@@ -92,6 +92,7 @@ from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 from src.retrieval.query_expansion import QueryExpander
 from src.retrieval.semantic_skill_kg import SemanticSkillKG
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
+from src.retrieval.spell_correction import SpellCorrector
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -159,6 +160,9 @@ class SearchRequest(BaseModel):
     use_ce: bool = False
     normalize_scores: bool = False
     alpha: float = 0.2
+    correct_spelling: bool = Field(
+        default=True, description="Rechtschreibfehler in der Query vor dem Retrieval automatisch korrigieren"
+    )
 
 
 class SearchResultItem(BaseModel):
@@ -172,6 +176,8 @@ class SearchResponse(BaseModel):
     base: str
     num_candidates_after_filter: Optional[int] = None
     results: List[SearchResultItem]
+    corrected_query: Optional[str] = None
+    spelling_corrected: bool = False
 
 
 class ReloadResponse(BaseModel):
@@ -355,6 +361,7 @@ class PipelineComponents:
     query_expander: Optional[QueryExpander] = None
     kg_reranker: Optional[KGReranker] = None
     ce_reranker: Optional[CrossEncoderReranker] = None
+    spell_corrector: Optional[SpellCorrector] = None
     doc_lats: np.ndarray = np.array([])
     doc_lons: np.ndarray = np.array([])
     doc_ids_with_geo: List[str] = []
@@ -428,6 +435,9 @@ def build_pipeline_components() -> PipelineComponents:
     if not CORPUS_PATH.exists():
         raise RuntimeError(f"Korpus nicht gefunden unter {CORPUS_PATH}")
     new_pc.corpus = load_jsonl(CORPUS_PATH)
+
+    logger.info("Initialisiere Rechtschreibkorrektur ...")
+    new_pc.spell_corrector = SpellCorrector(new_pc.corpus)
 
     # Queries/Qrels sind nur für die /evaluate-Endpoints relevant und
     # rein optional -- falls die Dateien (noch) nicht existieren, bleibt
@@ -683,12 +693,22 @@ def evaluate_grid(req: EvaluateGridRequest):
         results=results,
     )
 
-
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest):
     if not PC.corpus:
         raise HTTPException(status_code=503, detail="Service noch nicht vollständig initialisiert.")
 
+    # --- Rechtschreibkorrektur (vor Filterung und Retrieval) ---
+    query_for_retrieval = req.query
+    corrected_query: Optional[str] = None
+    spelling_corrected = False
+    if req.correct_spelling and PC.spell_corrector is not None:
+        corrected_query, spelling_corrected = PC.spell_corrector.correct(req.query)
+        if spelling_corrected:
+            logger.info("Rechtschreibkorrektur: '%s' -> '%s'", req.query, corrected_query)
+            query_for_retrieval = corrected_query
+
+    # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
     allowed_ids = get_allowed_doc_ids(
         PC.corpus, req.filters, PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo
     )
@@ -696,9 +716,15 @@ def search(req: SearchRequest):
     if allowed_ids is not None and len(allowed_ids) == 0:
         # Filter hat alles herausgefiltert -> leeres Ergebnis, kein Fehler
         return SearchResponse(
-            query=req.query, base=req.base, num_candidates_after_filter=0, results=[]
+            query=req.query,
+            base=req.base,
+            num_candidates_after_filter=0,
+            results=[],
+            corrected_query=corrected_query if spelling_corrected else None,
+            spelling_corrected=spelling_corrected,
         )
 
+    # --- Pipeline zusammenbauen (BM25 / Dense / RRF / Alpha / XGB + Modifier) ---
     pipeline = ComponentPipeline(
         scorer=make_scorer(req.base),
         corpus=PC.corpus,
@@ -709,10 +735,9 @@ def search(req: SearchRequest):
         normalize_before_kg=req.normalize_scores,
     )
 
-    # Setzt voraus, dass ComponentPipeline.search() um die Parameter
-    # allowed_ids und return_scores erweitert wurde (siehe pipeline.py).
+    # Wichtig: hier wird die ggf. korrigierte Query verwendet, nicht req.query.
     raw_results = pipeline.search(
-        req.query, k=req.top_k, allowed_ids=allowed_ids, return_scores=True
+        query_for_retrieval, k=req.top_k, allowed_ids=allowed_ids, return_scores=True
     )
 
     results = [
@@ -729,4 +754,6 @@ def search(req: SearchRequest):
         base=req.base,
         num_candidates_after_filter=len(allowed_ids) if allowed_ids is not None else len(PC.corpus),
         results=results,
+        corrected_query=corrected_query if spelling_corrected else None,
+        spelling_corrected=spelling_corrected,
     )
