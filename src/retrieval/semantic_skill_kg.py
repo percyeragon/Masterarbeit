@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from sentence_transformers import SentenceTransformer
 import numpy as np
@@ -64,14 +65,17 @@ class SemanticSkillKG:
         loaded = False
         if self.cache_dir and not force_rebuild:
             try:
-                loaded = self._try_load_cache(corpus)
+                loaded = self._try_load_cache()
                 if not loaded:
                     logger.warning(
                         "KG-Cache unter %s nicht nutzbar (siehe vorherige Log-Zeile für Grund) — baue neu.",
                         self.cache_dir,
                     )
                 else:
-                    logger.info("KG-Cache erfolgreich geladen aus %s (%d Dokumente).", self.cache_dir, len(self.jobs))
+                    logger.info(
+                        "KG-Cache erfolgreich geladen aus %s (%d Dokumente, %d Terme) — gleiche jetzt mit aktuellem Korpus ab.",
+                        self.cache_dir, len(self.jobs), len(self.term_vocab),
+                    )
             except Exception:
                 logger.exception(
                     "Unerwarteter Fehler beim Laden des KG-Cache unter %s — baue neu.", self.cache_dir
@@ -82,15 +86,30 @@ class SemanticSkillKG:
 
         if not loaded:
             self._build(corpus)
-            if self.cache_dir:
-                try:
-                    self._save_cache()
-                    logger.info("KG-Cache gespeichert unter %s.", self.cache_dir)
-                except Exception:
-                    logger.exception("Fehler beim Speichern des KG-Cache unter %s.", self.cache_dir)
+        else:
+            # Cache vorhanden: nicht neu bauen, sondern nur die Differenz zum
+            # aktuellen Korpus (neu/geändert/entfernt) inkrementell verarbeiten.
+            self._reconcile(corpus)
 
-    def _try_load_cache(self, corpus) -> bool:
-        """Attempt to load cached artifacts. Returns True if successful and compatible."""
+        if self.cache_dir:
+            try:
+                self._save_cache()
+                logger.info("KG-Cache gespeichert unter %s.", self.cache_dir)
+            except Exception:
+                logger.exception("Fehler beim Speichern des KG-Cache unter %s.", self.cache_dir)
+
+    # -------------------------------------------------
+    # CACHE: LADEN / SPEICHERN
+    # -------------------------------------------------
+    @staticmethod
+    def _hash_text(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _try_load_cache(self) -> bool:
+        """Lädt Cache-Artefakte von der Platte, OHNE den aktuellen Korpus zu
+        vergleichen. Der Abgleich mit dem aktuell übergebenen Korpus passiert
+        separat und inkrementell in _reconcile(), damit eine Änderung an
+        einzelnen Dokumenten nicht den gesamten Cache verwirft."""
         cd = self.cache_dir
         if not cd.exists() or not cd.is_dir():
             logger.info("KG-Cache-Verzeichnis %s existiert nicht — kein Cache vorhanden.", cd)
@@ -136,18 +155,6 @@ class SemanticSkillKG:
 
         self.job_matrix = np.load(cd / "job_matrix.npy").astype(np.float32)
 
-        # sanity: corpus keys must match cached jobs keys
-        cached_keys = set(self.jobs.keys())
-        current_keys = set(corpus.keys())
-        if current_keys != cached_keys:
-            diff = current_keys ^ cached_keys
-            logger.info(
-                "KG-Cache passt nicht zum aktuellen Korpus (Cache: %d Dokumente, aktuell: %d Dokumente, "
-                "Differenz: %d IDs, z.B. %s) — verwerfe Cache.",
-                len(cached_keys), len(current_keys), len(diff), list(diff)[:5],
-            )
-            return False
-
         return True
 
     def _save_cache(self):
@@ -178,6 +185,184 @@ class SemanticSkillKG:
         np.save(cd / "job_matrix.npy", self.job_matrix)
 
     # -------------------------------------------------
+    # INKREMENTELLES UPDATE (statt vollem Rebuild bei Korpusänderung)
+    # -------------------------------------------------
+    def _reconcile(self, corpus):
+        """Vergleicht Content-Hashes der geladenen Cache-Dokumente gegen den
+        aktuell übergebenen Korpus und verarbeitet nur die Differenz:
+        - neue Dokumente: Terme extrahieren, neue Term-Embeddings berechnen,
+          neue Terme in den Graphen einhängen, Job-Embedding berechnen
+        - geänderte Dokumente: wie neu behandelt (alte Terme/Embedding verworfen)
+        - entfernte Dokumente: aus jobs/job_terms/job_matrix entfernt
+        - unveränderte Dokumente: bleiben komplett unangetastet
+        """
+        old_hashes = {doc_id: self._hash_text(text) for doc_id, text in self.jobs.items()}
+        new_hashes = {doc_id: self._hash_text(doc.get("text", "")) for doc_id, doc in corpus.items()}
+
+        old_ids, new_ids = set(old_hashes), set(new_hashes)
+        added = new_ids - old_ids
+        removed = old_ids - new_ids
+        common = new_ids & old_ids
+        changed = {d for d in common if new_hashes[d] != old_hashes[d]}
+        touched = added | changed
+
+        if not touched and not removed:
+            logger.info("Korpus unverändert (%d Dokumente) — kein Rebuild nötig.", len(new_ids))
+            return
+
+        logger.info(
+            "Inkrementelles KG-Update: %d neu, %d geändert, %d entfernt, %d unverändert.",
+            len(added), len(changed), len(removed), len(common) - len(changed),
+        )
+
+        # 1. veraltete Jobs entfernen (removed + changed; changed wird gleich neu extrahiert)
+        for doc_id in removed | changed:
+            self.jobs.pop(doc_id, None)
+            self.job_terms.pop(doc_id, None)
+
+        # 2. Terme nur für neue/geänderte Docs extrahieren
+        new_terms_found = set()
+        for doc_id in tqdm(touched, desc="Extracting terms (incremental)", unit="job"):
+            text = corpus[doc_id].get("text", "")
+            self.jobs[doc_id] = text
+            terms = self._extract_terms(text)
+            self.job_terms[doc_id] = terms
+            new_terms_found.update(terms)
+
+        # 3. nur wirklich neue Vokabel-Terme embedden (Rest bereits im Cache vorhanden)
+        unseen_terms = sorted(t for t in new_terms_found if t not in self.term_index)
+        if unseen_terms:
+            new_embs = self.model.encode(
+                unseen_terms,
+                normalize_embeddings=True,
+                batch_size=256,
+                show_progress_bar=True,
+            ).astype(np.float32)
+
+            start_idx = len(self.term_vocab)
+            for offset, term in enumerate(unseen_terms):
+                self.term_index[term] = start_idx + offset
+            self.term_vocab.extend(unseen_terms)
+
+            if self.term_matrix is None or self.term_matrix.shape[0] == 0:
+                self.term_matrix = new_embs
+            else:
+                self.term_matrix = np.vstack([self.term_matrix, new_embs])
+
+            self._link_new_terms(unseen_terms)
+        else:
+            logger.info("Keine neuen Terme im Vokabular — Term-Graph bleibt unverändert.")
+
+        # 4. Job-Embeddings: nur touched Docs neu encoden, Rest aus altem job_matrix übernehmen
+        self._rebuild_job_matrix(touched)
+
+        logger.info(
+            "Inkrementelles KG-Update abgeschlossen: %d Dokumente, %d Terme im Vokabular.",
+            len(self.jobs), len(self.term_vocab),
+        )
+
+    def _link_new_terms(self, new_terms: list):
+        """Verlinkt neue Terme im term_graph gegen das (gewachsene) Gesamtvokabular.
+        Bereits bestehende Alt-Alt-Kanten werden nicht neu berechnet, da sich
+        deren Embeddings nicht verändert haben."""
+        if not new_terms:
+            return
+        thresh = self.sim_threshold_skill
+        new_idx = [self.term_index[t] for t in new_terms]
+        new_matrix = self.term_matrix[new_idx]
+
+        backend = self._resolve_ann_backend()
+        if backend == "faiss":
+            # Index muss über das gewachsene Vokabular neu aufgebaut werden,
+            # da FAISS-Indizes nicht inkrementell erweiterbar sind (HNSW).
+            dim = self.term_matrix.shape[1]
+            index = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
+            index.hnsw.efConstruction = 80
+            index.hnsw.efSearch = 64
+            index.add(self.term_matrix)
+            self.term_faiss_index = index
+
+            k = min(self.ann_top_k + 1, len(self.term_vocab))
+            sims, idxs = index.search(new_matrix, k)
+
+            for local_i, global_i in enumerate(new_idx):
+                t1 = self.term_vocab[global_i]
+                for sim, global_j in zip(sims[local_i], idxs[local_i]):
+                    if global_j == -1 or global_j == global_i:
+                        continue
+                    if sim < thresh:
+                        continue
+                    t2 = self.term_vocab[global_j]
+                    sim = float(sim)
+                    existing = self.term_graph[t1].get(t2)
+                    if existing is None or sim > existing:
+                        self.term_graph[t1][t2] = sim
+                        self.term_graph[t2][t1] = sim
+        else:
+            # exact: neue Terme gegen das GESAMTE Vokabular vergleichen,
+            # alt-alt Paare werden nicht neu berechnet
+            sims = new_matrix @ self.term_matrix.T
+            new_idx_set = set(new_idx)
+
+            for local_i, global_i in enumerate(new_idx):
+                row = sims[local_i]
+                candidates = np.where(row >= thresh)[0]
+                t1 = self.term_vocab[global_i]
+                for global_j in candidates:
+                    if global_j == global_i:
+                        continue
+                    if global_j in new_idx_set and global_j < global_i:
+                        continue  # neu-neu Paar nicht doppelt verarbeiten
+                    t2 = self.term_vocab[global_j]
+                    sim = float(row[global_j])
+                    self.term_graph[t1][t2] = sim
+                    self.term_graph[t2][t1] = sim
+
+        logger.info(
+            "Term-Graph erweitert: %d neue Terme verlinkt (Vokabular gesamt: %d).",
+            len(new_terms), len(self.term_vocab),
+        )
+
+    def _rebuild_job_matrix(self, touched_ids):
+        """Encodiert nur die touched Job-Texte neu; unveränderte Zeilen werden
+        1:1 aus der alten job_matrix übernommen statt neu berechnet."""
+        old_id_to_row = {jid: i for i, jid in enumerate(self.job_ids)}
+
+        touched_ids = list(touched_ids)
+        touched_texts = [self.jobs[jid] for jid in touched_ids]
+        touched_emb_map = {}
+        if touched_texts:
+            touched_embs = self.model.encode(
+                touched_texts,
+                normalize_embeddings=True,
+                batch_size=64,
+                show_progress_bar=True,
+            ).astype(np.float32)
+            touched_emb_map = dict(zip(touched_ids, touched_embs))
+
+        new_job_ids = list(self.jobs.keys())
+
+        if touched_texts:
+            dim = touched_embs.shape[1]
+        elif self.job_matrix is not None and self.job_matrix.shape[0] > 0:
+            dim = self.job_matrix.shape[1]
+        else:
+            dim = 1
+
+        new_matrix = np.zeros((len(new_job_ids), dim), dtype=np.float32)
+
+        for i, jid in enumerate(new_job_ids):
+            if jid in touched_emb_map:
+                new_matrix[i] = touched_emb_map[jid]
+            else:
+                old_row = old_id_to_row.get(jid)
+                if old_row is not None:
+                    new_matrix[i] = self.job_matrix[old_row]
+
+        self.job_ids = new_job_ids
+        self.job_matrix = new_matrix
+
+    # -------------------------------------------------
     # 1. TERM EXTRACTION (NO LABELS AVAILABLE)
     # -------------------------------------------------
     def _extract_terms(self, text: str):
@@ -196,7 +381,7 @@ class SemanticSkillKG:
         return set(tokens + bigrams)
 
     # -------------------------------------------------
-    # 2. BUILD GRAPH
+    # 2. BUILD GRAPH (voller Rebuild — nur wenn kein nutzbarer Cache vorhanden ist)
     # -------------------------------------------------
     def _build(self, corpus):
 
