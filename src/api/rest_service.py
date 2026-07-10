@@ -95,6 +95,7 @@ from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
 from src.retrieval.spell_correction import SpellCorrector
 from src.retrieval.abbreviation_expansion import AbbreviationExpander
 from src.retrieval.spelling_variants import SpellingVariantNormalizer
+from src.retrieval.behoerden_normalizer import BehoerdenNormalizer
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -124,6 +125,7 @@ DENSE_CACHE_PATH = Path("models/dense_embeddings.npy")
 SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
 ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
 VARIANT_CONFIG_PATH = Path("config/spelling_variants.json")
+BEHOERDEN_CONFIG_PATH = Path("config/behoerdensprache.json")
 
 # ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
 # passen. Falls die Felder dort anders heißen oder noch nicht existieren,
@@ -175,6 +177,10 @@ class SearchRequest(BaseModel):
         default=True,
         description="Schreibvarianten (Gender-Formen, ß/ss, Homeoffice/Home-Office, ...) normalisieren",
     )
+    normalize_behoerdensprache: bool = Field(
+        default=True,
+        description="Amtsdeutsch-Begriffe (Tätigkeitsmerkmale, Sachbearbeitung, ...) um Klartext-Synonyme ergänzen und umgekehrt",
+    )
 
 
 class SearchResultItem(BaseModel):
@@ -192,6 +198,8 @@ class SearchResponse(BaseModel):
     spelling_corrected: bool = False
     expanded_query: Optional[str] = None
     abbreviations_expanded: bool = False
+    behoerdensprache_expanded_query: Optional[str] = None
+    behoerdensprache_expanded: bool = False
 
 
 class ReloadResponse(BaseModel):
@@ -378,6 +386,7 @@ class PipelineComponents:
     spell_corrector: Optional[SpellCorrector] = None
     abbreviation_expander: Optional[AbbreviationExpander] = None
     variant_normalizer: Optional[SpellingVariantNormalizer] = None
+    behoerden_normalizer: Optional[BehoerdenNormalizer] = None
     doc_lats: np.ndarray = np.array([])
     doc_lons: np.ndarray = np.array([])
     doc_ids_with_geo: List[str] = []
@@ -458,6 +467,11 @@ def build_pipeline_components() -> PipelineComponents:
     logger.info("Initialisiere Abkürzungserkennung ...")
     new_pc.abbreviation_expander = AbbreviationExpander(
     custom_path=ABBREVIATION_CONFIG_PATH if ABBREVIATION_CONFIG_PATH.exists() else None
+    )
+
+    logger.info("Initialisiere Behördensprache-Normalisierung ...")
+    new_pc.behoerden_normalizer = BehoerdenNormalizer(
+        custom_path=BEHOERDEN_CONFIG_PATH if BEHOERDEN_CONFIG_PATH.exists() else None
     )
 
     logger.info("Initialisiere Schreibweisen-Normalisierung ...")
@@ -754,6 +768,16 @@ def search(req: SearchRequest):
             normalized_query_str = normalized
             query_for_retrieval = normalized
 
+    # --- Behördensprache/Amtsdeutsch-Synonyme (nach Abkürzungen, vor Schreibvarianten) ---
+    behoerdensprache_expanded = False
+    behoerden_expanded_query_str: Optional[str] = None
+    if req.normalize_behoerdensprache and PC.behoerden_normalizer is not None:
+        behoerden_expanded, behoerdensprache_expanded = PC.behoerden_normalizer.expand_query(query_for_retrieval)
+        if behoerdensprache_expanded:
+            logger.info("Behördensprache erweitert: '%s' -> '%s'", query_for_retrieval, behoerden_expanded)
+            behoerden_expanded_query_str = behoerden_expanded
+            query_for_retrieval = behoerden_expanded
+
     # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
     allowed_ids = get_allowed_doc_ids(
         PC.corpus, req.filters, PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo
@@ -770,6 +794,8 @@ def search(req: SearchRequest):
             spelling_corrected=spelling_corrected,
             expanded_query=expanded_query_str,
             abbreviations_expanded=abbreviations_expanded,
+            behoerdensprache_expanded_query=behoerden_expanded_query_str,
+            behoerdensprache_expanded=behoerdensprache_expanded,
         )
 
     # --- Pipeline zusammenbauen (BM25 / Dense / RRF / Alpha / XGB + Modifier) ---
@@ -806,4 +832,6 @@ def search(req: SearchRequest):
         spelling_corrected=spelling_corrected,
         expanded_query=expanded_query_str,
         abbreviations_expanded=abbreviations_expanded,
+        behoerdensprache_expanded_query=behoerden_expanded_query_str,
+        behoerdensprache_expanded=behoerdensprache_expanded,
     )
