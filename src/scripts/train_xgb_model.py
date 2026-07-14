@@ -33,14 +33,18 @@ def load_qrels(path):
 def main():
     corpus = load_jsonl(DATASET_DIR / "corpus.jsonl")
     queries = load_jsonl(DATASET_DIR / "queries.jsonl")
-    qrels = load_qrels(DATASET_DIR / "qrels" / "test.tsv")
+    qrels = load_qrels(DATASET_DIR / "qrels" / "train.tsv")
+
+    # Defensiv: nur die Queries übergeben, die tatsächlich im Train-Split sind,
+    # falls LTRDatasetBuilder.build() nicht selbst nach qrels.keys() filtert
+    queries = {qid: q for qid, q in queries.items() if qid in qrels}
 
     bm25 = BM25Retriever(corpus)
     dense = DenseRetriever(corpus)
 
     builder = LTRDatasetBuilder(bm25=bm25, dense=dense, corpus=corpus, qrels=qrels)
     X, y, group = builder.build(queries, candidate_k=50)
-
+    
     model = XGBFusionModel()
     model.train(X, y, group=group)
 
