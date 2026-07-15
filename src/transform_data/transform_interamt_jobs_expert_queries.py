@@ -73,17 +73,102 @@ BEFRISTUNG_MAP = {
     "KEINE_ANGABE":                 "",
 }
 
-def parse_tv(raw):
-    if not raw:
-        return "", ""
-    parts = [p.strip() for p in raw.split(",")]
-    az, bf = "", ""
-    for p in parts:
-        if p in ARBEITSZEIT_MAP:
-            az = ARBEITSZEIT_MAP[p]
-        elif p in BEFRISTUNG_MAP:
-            bf = BEFRISTUNG_MAP[p]
-    return az, bf
+# Mapping der "type"-Discriminator-Werte aus dienstverhaeltnise[] (siehe
+# API-Schema: DienstverhaeltnisAngestellter/-Beamter/-DualesStudium/...)
+# auf lesbare, filterbare Labels fürs corpus.jsonl.
+DIENSTVERHAELTNIS_TYPE_LABELS = {
+    "ANGESTELLTER":       "Angestellter",
+    "BEAMTER":             "Beamter",
+    "DUALES_STUDIUM":      "Duales Studium",
+    "PRAKTIKUM":           "Praktikum",
+    "BEAMTENANWAERTER":    "Beamtenanwärter",
+    "AUSBILDUNG":          "Ausbildung",
+    "RUHESTAND":           "Ruhestand",
+}
+
+def map_arbeitszeit(raw):
+    """Mappt das top-level Feld 'teilzeitVollzeit' (VOLLZEIT/TEILZEIT/BEIDES_MOEGLICH)."""
+    return ARBEITSZEIT_MAP.get(raw, "")
+
+
+def map_befristung(raw):
+    """
+    Mappt das top-level Feld 'beschaeftigungsdauer' (UNBEFRISTET/BEFRISTET/
+    BEFRISTET_OPTION_UNBEFRISTET/KEINE_ANGABE).
+
+    WICHTIG: Das ist ein EIGENES Feld in der Interamt-API, keine Komma-
+    Erweiterung von 'teilzeitVollzeit'. Die alte parse_tv()-Funktion hat
+    versucht, die Befristung aus 'teilzeitVollzeit' herauszuparsen --
+    dort stehen aber nur VOLLZEIT/TEILZEIT/BEIDES_MOEGLICH-Werte drin, nie
+    UNBEFRISTET/BEFRISTET. Dadurch war die Befristung im Corpus (Text wie
+    strukturiert) bisher immer leer, unabhängig vom echten Wert im Rohdatensatz.
+    """
+    return BEFRISTUNG_MAP.get(raw, "")
+
+
+# Mapping des "bewerbungsprozess"-Enums auf lesbare Labels. Ist reiner
+# Verfahrenshinweis (kein Freitext/keine URL, wie zuvor angenommen).
+BEWERBUNGSPROZESS_LABELS = {
+    "ONLINE": "Online-Bewerbung",
+    "ONLINE_URL_BEHOERDE": "Online-Bewerbung über Behörden-Portal",
+    "OHNE_SYSTEMUNTERSTUETZUNG": "Ohne Online-System (z.B. E-Mail/Post)",
+}
+
+
+def normalize_dienstverhaeltnisse(items):
+    """
+    dienstverhaeltnise[] enthält typisierte Objekte (Discriminator-Feld
+    "type": ANGESTELLTER/BEAMTER/...). Für Filterung/Anzeige reicht uns
+    eine flache Liste lesbarer Labels; die typspezifischen Zusatzfelder
+    (Tarif, Entgeltgruppe, Besoldung, Laufbahngruppe, Wochenarbeitszeit,
+    Ausbildungsdauer) lassen wir hier bewusst weg, da sie fürs Retrieval/
+    Filtern aktuell nicht gebraucht werden.
+    """
+    labels = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        raw_type = str(item.get("type", "")).strip().upper()
+        if not raw_type:
+            continue
+        label = DIENSTVERHAELTNIS_TYPE_LABELS.get(raw_type, raw_type.replace("_", " ").title())
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def normalize_einsatzorte(items):
+    """
+    einsatzorte[] enthält pro Standort Ort/Bundesland/PLZ + bereits
+    aufgelöste Koordinaten. Die geben wir strukturiert weiter, damit der
+    REST-Service für Umkreissuchen nicht mehr per Ortsname nachgeocoden
+    muss (unzuverlässig bei kleinen Orten) sondern die echten Koordinaten
+    aus der Quelle nutzen kann.
+    """
+    result = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        ort = str(item.get("ort", "") or "").strip() or None
+        bundesland = str(item.get("bundesland", "") or "").strip() or None
+        plz = str(item.get("plz", "") or "").strip() or None
+        lat_raw = item.get("latitude")
+        lon_raw = item.get("longitude")
+        try:
+            lat = float(lat_raw) if lat_raw not in (None, "") else None
+            lon = float(lon_raw) if lon_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            lat, lon = None, None
+        if ort is None and bundesland is None and plz is None and lat is None and lon is None:
+            continue
+        result.append({
+            "ort": ort,
+            "bundesland": bundesland,
+            "plz": plz,
+            "latitude": lat,
+            "longitude": lon,
+        })
+    return result
 
 # =====================================================
 # TEXT-HELPERS
@@ -410,11 +495,30 @@ for idx, rec in enumerate(records):
     fachrichtung = get_str(rec, "fachrichtung").lower()
     ort, bl      = get_ort(rec)
     behoerde     = get_str(rec, "behoerde")
-    az, bf       = parse_tv(get_str(rec, "teilzeitVollzeit"))
+    az           = map_arbeitszeit(get_str(rec, "teilzeitVollzeit"))
+    bf           = map_befristung(get_str(rec, "beschaeftigungsdauer"))
     raw_desc     = get_str(rec, "stellenbeschreibung")
     desc_clean   = strip_html(raw_desc)
     desc_snippet = extract_best_snippet(raw_desc)
     desc_kws     = extract_keywords(desc_clean, n=6)
+
+    # Strukturierte Rohfelder direkt aus der Interamt-API-Antwort, die wir
+    # 1:1 (normalisiert) mit ins Corpus schreiben, damit der REST-Service
+    # darauf filtern kann statt den Freitext parsen zu müssen.
+    dienstverhaeltnis_labels = normalize_dienstverhaeltnisse(rec.get("dienstverhaeltnise"))
+    einsatzorte_normalized   = normalize_einsatzorte(rec.get("einsatzorte"))
+    behoerde_url             = get_str(rec, "behoerdeUrl") or None
+    kennung                  = get_str(rec, "kennung") or None
+    # datumVeroeffentlicht fehlt bei einigen Datensätzen (z.B. Initiativ-
+    # bewerbungen) -- datumLiveVom ist offenbar immer gesetzt und dient
+    # als Fallback für "seit wann online".
+    veroeffentlicht_am       = get_str(rec, "datumVeroeffentlicht") or get_str(rec, "datumLiveVom") or None
+    # Echte Bewerbungsfrist (nicht bei jedem Job vorhanden, z.B. nicht bei
+    # Initiativbewerbungen/Dauerausschreibungen ohne festes Enddatum).
+    bewerbungsfrist          = get_str(rec, "datumBewerbungsfrist") or None
+    bewerbungsprozess_raw    = get_str(rec, "bewerbungsprozess")
+    bewerbungsprozess        = BEWERBUNGSPROZESS_LABELS.get(bewerbungsprozess_raw, bewerbungsprozess_raw or None)
+    anzahl_posten            = rec.get("anzahlPosten")
 
     processed.append({
         "_id":          f"job_{idx}",
@@ -430,6 +534,14 @@ for idx, rec in enumerate(records):
         "desc_clean":   desc_clean,
         "desc_snippet": desc_snippet,
         "desc_kws":     desc_kws,
+        "dienstverhaeltnis": dienstverhaeltnis_labels,
+        "einsatzorte":       einsatzorte_normalized,
+        "behoerde_url":      behoerde_url,
+        "kennung":           kennung,
+        "veroeffentlicht_am": veroeffentlicht_am,
+        "bewerbungsfrist":   bewerbungsfrist,
+        "bewerbungsprozess": bewerbungsprozess,
+        "anzahl_posten":     anzahl_posten,
     })
 
 # =====================================================
@@ -462,10 +574,30 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
                 text = text[:last_dot + 1]
             parts.append(text)
 
+        # WICHTIG: "text" bleibt inhaltlich unverändert (identisch zur
+        # bisherigen Version) -- BM25/Dense-Index und der inkrementelle
+        # Embedding-Cache (Content-Hash) bleiben dadurch beim Reload gültig.
+        # Die strukturierten Felder unten sind rein additiv.
         f.write(json.dumps({
             "_id":   p["_id"],
             "title": p["raw_title"],
             "text":  " ".join(parts),
+            # --- Zusätzliche strukturierte Felder für Filterung/Anzeige ---
+            "dienstverhaeltnis":    p["dienstverhaeltnis"] or None,
+            "bereich":              p["aufgaben"] or None,
+            "fachrichtung":         p["fachrichtung"] or None,
+            "beschaeftigungsart":   p["arbeitszeit"] or None,
+            "beschaeftigungsdauer": p["befristung"] or None,
+            "dienstort":            p["ort"] or None,
+            "bundesland":           p["bundesland"] or None,
+            "einsatzorte":          p["einsatzorte"] or None,
+            "dienststelle":         p["behoerde"] or None,
+            "url":                  p["behoerde_url"],
+            "kennung":              p["kennung"],
+            "veroeffentlicht_am":   p["veroeffentlicht_am"],
+            "bewerbungsfrist":      p["bewerbungsfrist"],
+            "bewerbungsprozess":    p["bewerbungsprozess"],
+            "anzahl_posten":        p["anzahl_posten"],
         }, ensure_ascii=False) + "\n")
 
 print(f"Corpus-Größe: {len(processed)}")

@@ -74,6 +74,7 @@ Beispiel-Request (mehrere Kombinationen, wie im Grid-Skript):
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -127,14 +128,38 @@ ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
 VARIANT_CONFIG_PATH = Path("config/spelling_variants.json")
 BEHOERDEN_CONFIG_PATH = Path("config/behoerdensprache.json")
 
-# ACHTUNG: Diese Feldnamen müssen zu deinem echten corpus.jsonl-Schema
-# passen. Falls die Felder dort anders heißen oder noch nicht existieren,
-# hier (und in SearchFilters weiter unten) anpassen.
-FIELD_DIENSTVERHAELTNIS = "dienstverhaeltnis"
-FIELD_BEREICH = "bereich"
+# Seit der Erweiterung von transform_dtag_to_beir.py schreibt corpus.jsonl
+# diese Felder als echte JSON-Keys (zusätzlich zum unveränderten "text").
+# Für ältere/nicht neu generierte corpus.jsonl-Dateien (nur "_id"/"title"/
+# "text") greift automatisch der Fallback über parse_preamble() weiter unten.
+FIELD_DIENSTVERHAELTNIS = "dienstverhaeltnis"  # Liste von Labels, z.B. ["Beamter"], ["Angestellter"]
+FIELD_BEREICH = "bereich"                      # Liste, aus aufgabenbereich[]
 FIELD_BESCHAEFTIGUNGSDAUER = "beschaeftigungsdauer"
-FIELD_BESCHAEFTIGUNGSART = "beschaeftigungsart"  # erwarteter Wert: "Teilzeit" / "Vollzeit"
-FIELD_DIENSTORT = "dienstort"  # angenommen: einzelner String. Falls Liste -> _any_in greift trotzdem.
+FIELD_BESCHAEFTIGUNGSART = "beschaeftigungsart"  # "Vollzeit" / "Teilzeit" / "Vollzeit oder Teilzeit"
+FIELD_DIENSTORT = "dienstort"    # primärer Ortsname (erster Einsatzort)
+FIELD_BUNDESLAND = "bundesland"
+FIELD_EINSATZORTE = "einsatzorte"  # Liste von {ort, bundesland, plz, latitude, longitude}
+FIELD_DIENSTSTELLE = "dienststelle"
+FIELD_URL = "url"
+FIELD_KENNUNG = "kennung"
+FIELD_VEROEFFENTLICHT_AM = "veroeffentlicht_am"
+FIELD_BEWERBUNGSFRIST = "bewerbungsfrist"
+FIELD_BEWERBUNGSPROZESS = "bewerbungsprozess"
+FIELD_ANZAHL_POSTEN = "anzahl_posten"
+FIELD_TEXT = "text"
+
+SNIPPET_MAX_CHARS = 280
+
+# Labels der strukturierten Präambel am Anfang jedes "text"-Feldes -- nur
+# noch als Fallback relevant, falls corpus.jsonl (noch) keine eigenen
+# JSON-Felder für obige FIELD_*-Konstanten hat.
+PREAMBLE_LABELS = ["Stelle", "Behörde", "Fachrichtung", "Aufgabenbereich", "Einsatzort", "Beschäftigung"]
+_PREAMBLE_LABEL_PATTERN = re.compile(r"\b(" + "|".join(PREAMBLE_LABELS) + r"):\s*([^.]*)\.")
+# Nach dieser Zeichen-Position im Text brechen wir das Präambel-Parsing ab,
+# um kein "Behörde:"/"Einsatzort:" aus dem freien Fließtext aufzuschnappen.
+_PREAMBLE_SEARCH_LIMIT_CHARS = 500
+
+
 
 
 # =====================================================
@@ -181,12 +206,47 @@ class SearchRequest(BaseModel):
         default=True,
         description="Amtsdeutsch-Begriffe (Tätigkeitsmerkmale, Sachbearbeitung, ...) um Klartext-Synonyme ergänzen und umgekehrt",
     )
+    include_document_details: bool = Field(
+        default=True,
+        description="Zusätzliche Dokument-Metadaten (Dienststelle, Bereich, Dienstort, Bewerbungsfrist, Snippet, ...) in den Ergebnissen mitliefern",
+    )
+
+
+class DocumentDetails(BaseModel):
+    """
+    Zusätzliche Metadaten zu einem Treffer. Kommen primär aus den echten
+    JSON-Feldern in corpus.jsonl (seit der Erweiterung von
+    transform_dtag_to_beir.py); für ältere corpus.jsonl-Dateien ohne diese
+    Felder greift ein Fallback über die Text-Präambel (siehe parse_preamble).
+    """
+    dienstverhaeltnis: Optional[List[str]] = None
+    bereich: Optional[List[str]] = None
+    fachrichtung: Optional[str] = None
+    beschaeftigungsart: Optional[str] = None
+    beschaeftigungsdauer: Optional[Any] = None
+    dienstort: Optional[str] = None
+    bundesland: Optional[str] = None
+    einsatzorte: Optional[List[str]] = None
+    dienststelle: Optional[str] = None
+    url: Optional[str] = None
+    kennung: Optional[str] = None
+    veroeffentlicht_am: Optional[str] = None
+    bewerbungsfrist: Optional[str] = None
+    bewerbungsprozess: Optional[str] = None
+    anzahl_posten: Optional[int] = None
+    snippet: Optional[str] = None
 
 
 class SearchResultItem(BaseModel):
     doc_id: str
     title: Optional[str] = None
     score: float
+    details: Optional[DocumentDetails] = None
+
+
+class QueryPreprocessingStep(BaseModel):
+    step: str
+    result: str
 
 
 class SearchResponse(BaseModel):
@@ -194,12 +254,8 @@ class SearchResponse(BaseModel):
     base: str
     num_candidates_after_filter: Optional[int] = None
     results: List[SearchResultItem]
-    corrected_query: Optional[str] = None
-    spelling_corrected: bool = False
-    expanded_query: Optional[str] = None
-    abbreviations_expanded: bool = False
-    behoerdensprache_expanded_query: Optional[str] = None
-    behoerdensprache_expanded: bool = False
+    final_query: str
+    preprocessing_applied: List[QueryPreprocessingStep] = Field(default_factory=list)
 
 
 class ReloadResponse(BaseModel):
@@ -292,12 +348,24 @@ def haversine_km(lat1: float, lon1: float, lat2_arr: np.ndarray, lon2_arr: np.nd
 # =====================================================
 
 def _any_in(doc_value: Any, allowed_values: List[str]) -> bool:
-    """Prüft ob doc_value (String oder Liste) mit einem der erlaubten Werte übereinstimmt."""
+    """Prüft ob doc_value (String oder Liste) case-insensitiv mit einem der erlaubten Werte übereinstimmt."""
     if doc_value is None:
         return False
+    allowed_lower = {v.lower() for v in allowed_values}
     if isinstance(doc_value, list):
-        return any(v in allowed_values for v in doc_value)
-    return doc_value in allowed_values
+        return any(str(v).lower() in allowed_lower for v in doc_value)
+    return str(doc_value).lower() in allowed_lower
+
+
+def _arbeitszeit_matches(doc_value: Any, wanted: str) -> bool:
+    """
+    "Beschäftigung" kann im Korpus "Vollzeit oder Teilzeit" lauten (beide
+    möglich). Ein Filter auf "Vollzeit" soll solche Jobs trotzdem finden,
+    daher hier Teilstring- statt Exact-Match (case-insensitiv).
+    """
+    if not doc_value:
+        return False
+    return wanted.lower() in str(doc_value).lower()
 
 
 def get_allowed_doc_ids(
@@ -348,7 +416,9 @@ def get_allowed_doc_ids(
             if filters.dienstort and not _any_in(doc.get(FIELD_DIENSTORT), filters.dienstort):
                 allowed.discard(doc_id)
                 continue
-            if filters.beschaeftigungsart and doc.get(FIELD_BESCHAEFTIGUNGSART) != filters.beschaeftigungsart:
+            if filters.beschaeftigungsart and not _arbeitszeit_matches(
+                doc.get(FIELD_BESCHAEFTIGUNGSART), filters.beschaeftigungsart
+            ):
                 allowed.discard(doc_id)
                 continue
 
@@ -420,14 +490,44 @@ def load_qrels(path: Path) -> dict:
 
 
 def build_doc_geo_cache(corpus: dict):
-    """Löst pro Dokument den Dienstort zu Koordinaten auf (einmalig, gecacht)."""
+    """
+    Löst pro Dokument den/die Einsatzort(e) zu Koordinaten auf (einmalig,
+    gecacht). Bevorzugt die bereits in "einsatzorte" mitgelieferten echten
+    Koordinaten (aus der Interamt-API, präzise); nur falls die fehlen, wird
+    per Ortsname (pgeocode) nachgeocoded -- als Fallback für ältere
+    corpus.jsonl-Dateien ohne "einsatzorte" bzw. für Orte ohne Koordinaten.
+    Ein Job kann so mehrere Einträge (mehrere Einsatzorte) im Cache haben.
+    """
     place_cache: dict = {}
     lats, lons, ids = [], [], []
 
     for doc_id, doc in corpus.items():
+        einsatzorte = doc.get(FIELD_EINSATZORTE)
+        used_precomputed = False
+        if einsatzorte:
+            for entry in einsatzorte:
+                if not isinstance(entry, dict):
+                    continue
+                lat, lon = entry.get("latitude"), entry.get("longitude")
+                if lat is None or lon is None:
+                    continue
+                try:
+                    lats.append(float(lat))
+                    lons.append(float(lon))
+                    ids.append(doc_id)
+                    used_precomputed = True
+                except (TypeError, ValueError):
+                    continue
+        if used_precomputed:
+            continue
+
+        # Fallback: Ortsname auflösen (altes Schema ohne "einsatzorte" bzw.
+        # ohne Koordinaten darin).
         ort = doc.get(FIELD_DIENSTORT)
         if isinstance(ort, list):
             ort = ort[0] if ort else None
+        if not ort:
+            ort = parse_preamble(doc.get(FIELD_TEXT)).get("Einsatzort")
         if not ort:
             continue
 
@@ -546,6 +646,119 @@ def build_pipeline_components() -> PipelineComponents:
 
     logger.info("Pipeline-Build abgeschlossen. %d Dokumente geladen.", len(new_pc.corpus))
     return new_pc
+
+
+# =====================================================
+# HILFSFUNKTIONEN FÜR SUCHERGEBNISSE
+# =====================================================
+
+def _make_snippet(text: Optional[str], max_chars: int = SNIPPET_MAX_CHARS) -> Optional[str]:
+    """Kürzt einen Text auf eine lesbare Länge (Wortgrenze, kein harter Cut)."""
+    if not text or not isinstance(text, str):
+        return None
+    text = " ".join(text.split())  # Whitespace/Zeilenumbrüche normalisieren
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    truncated = text[:max_chars].rsplit(" ", 1)[0]
+    return truncated + "…"
+
+
+def parse_preamble(text: Optional[str]) -> Dict[str, Any]:
+    """
+    Die "text"-Felder im Korpus beginnen mit einer strukturierten Präambel
+    aus Label:Wert-Sätzen, z.B.
+        "Stelle: ... . Behörde: Stadt Rheine. Aufgabenbereich: allgemeine
+         verwaltung, it und telekommunikation. Einsatzort: Rheine.
+         Beschäftigung: Vollzeit. <freier Fließtext ...>"
+    corpus.jsonl hat dafür KEINE eigenen JSON-Felder -- wir parsen die
+    Präambel deshalb hier heraus. Gibt ein Dict mit den gefundenen Labels
+    (als Rohstrings) plus "_preamble_end" (Zeichenindex, ab dem der freie
+    Fließtext beginnt) zurück.
+    """
+    result: Dict[str, Any] = {"_preamble_end": 0}
+    if not text:
+        return result
+
+    for match in _PREAMBLE_LABEL_PATTERN.finditer(text):
+        if match.start() > _PREAMBLE_SEARCH_LIMIT_CHARS:
+            break
+        label, value = match.group(1), match.group(2).strip()
+        if label not in result:  # erstes Vorkommen zählt -- das ist die Präambel
+            result[label] = value
+        result["_preamble_end"] = max(result["_preamble_end"], match.end())
+
+    return result
+
+
+def _format_einsatzorte(einsatzorte: Optional[List[dict]]) -> Optional[List[str]]:
+    """Wandelt die strukturierte einsatzorte-Liste in lesbare 'Ort (Bundesland)'-Strings für die Anzeige um."""
+    if not einsatzorte:
+        return None
+    formatted = []
+    for entry in einsatzorte:
+        if not isinstance(entry, dict):
+            continue
+        ort = entry.get("ort")
+        bundesland = entry.get("bundesland")
+        if ort and bundesland:
+            formatted.append(f"{ort} ({bundesland})")
+        elif ort:
+            formatted.append(ort)
+    return formatted or None
+
+
+def build_document_details(doc: dict) -> Optional[DocumentDetails]:
+    """
+    Baut das DocumentDetails-Objekt für ein Korpusdokument. Echte
+    JSON-Felder (seit der Erweiterung von transform_dtag_to_beir.py) haben
+    Vorrang; ansonsten wird aus der Text-Präambel geparst (siehe
+    parse_preamble, für ältere corpus.jsonl-Dateien). Liefert None, wenn
+    gar nichts gefunden wurde.
+    """
+    text = doc.get(FIELD_TEXT)
+    preamble = parse_preamble(text)
+    preamble_end = preamble.get("_preamble_end", 0)
+
+    bereich = doc.get(FIELD_BEREICH)
+    if bereich is None:
+        aufgabenbereich = preamble.get("Aufgabenbereich")
+        bereich = [b.strip() for b in aufgabenbereich.split(",") if b.strip()] if aufgabenbereich else None
+
+    body_text = text[preamble_end:] if text else None
+
+    details = DocumentDetails(
+        dienstverhaeltnis=doc.get(FIELD_DIENSTVERHAELTNIS),
+        bereich=bereich,
+        fachrichtung=doc.get("fachrichtung") or preamble.get("Fachrichtung"),
+        beschaeftigungsart=doc.get(FIELD_BESCHAEFTIGUNGSART) or preamble.get("Beschäftigung"),
+        beschaeftigungsdauer=doc.get(FIELD_BESCHAEFTIGUNGSDAUER),
+        dienstort=doc.get(FIELD_DIENSTORT) or preamble.get("Einsatzort"),
+        bundesland=doc.get(FIELD_BUNDESLAND),
+        einsatzorte=_format_einsatzorte(doc.get(FIELD_EINSATZORTE)),
+        dienststelle=doc.get(FIELD_DIENSTSTELLE) or preamble.get("Behörde"),
+        url=doc.get(FIELD_URL),
+        kennung=doc.get(FIELD_KENNUNG),
+        veroeffentlicht_am=doc.get(FIELD_VEROEFFENTLICHT_AM),
+        bewerbungsfrist=doc.get(FIELD_BEWERBUNGSFRIST),
+        bewerbungsprozess=doc.get(FIELD_BEWERBUNGSPROZESS),
+        anzahl_posten=doc.get(FIELD_ANZAHL_POSTEN),
+        snippet=_make_snippet(body_text),
+    )
+    if not any(v is not None for v in details.model_dump().values()):
+        return None
+    return details
+
+
+def build_result_item(doc_id: str, score: float, corpus: dict, include_details: bool) -> SearchResultItem:
+    doc = corpus.get(doc_id, {})
+    return SearchResultItem(
+        doc_id=doc_id,
+        title=doc.get("title"),
+        score=float(score),
+        details=build_document_details(doc) if include_details else None,
+    )
 
 
 # =====================================================
@@ -733,50 +946,54 @@ def evaluate_grid(req: EvaluateGridRequest):
         results=results,
     )
 
+
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest):
     if not PC.corpus:
         raise HTTPException(status_code=503, detail="Service noch nicht vollständig initialisiert.")
 
-    # --- Rechtschreibkorrektur (vor Filterung und Retrieval) ---
     query_for_retrieval = req.query
-    corrected_query: Optional[str] = None
-    spelling_corrected = False
+    preprocessing_applied: List[QueryPreprocessingStep] = []
+
+    # --- Rechtschreibkorrektur (vor Filterung und Retrieval) ---
     if req.correct_spelling and PC.spell_corrector is not None:
         corrected_query, spelling_corrected = PC.spell_corrector.correct(req.query)
         if spelling_corrected:
             logger.info("Rechtschreibkorrektur: '%s' -> '%s'", req.query, corrected_query)
             query_for_retrieval = corrected_query
+            preprocessing_applied.append(
+                QueryPreprocessingStep(step="spelling_correction", result=corrected_query)
+            )
 
     # --- Abkürzungserkennung (nach Rechtschreibkorrektur, vor Retrieval) ---
-    abbreviations_expanded = False
-    expanded_query_str: Optional[str] = None
     if req.expand_abbreviations and PC.abbreviation_expander is not None:
         expanded, abbreviations_expanded = PC.abbreviation_expander.expand(query_for_retrieval)
         if abbreviations_expanded:
             logger.info("Abkürzungen erkannt: '%s' -> '%s'", query_for_retrieval, expanded)
-            expanded_query_str = expanded
             query_for_retrieval = expanded
-
-    # --- Schreibvarianten-Normalisierung (nach Abkürzungen, vor Retrieval) ---
-    variants_normalized = False
-    normalized_query_str: Optional[str] = None
-    if req.normalize_spelling_variants and PC.variant_normalizer is not None:
-        normalized, variants_normalized = PC.variant_normalizer.expand_query(query_for_retrieval)
-        if variants_normalized:
-            logger.info("Schreibvarianten normalisiert: '%s' -> '%s'", query_for_retrieval, normalized)
-            normalized_query_str = normalized
-            query_for_retrieval = normalized
+            preprocessing_applied.append(
+                QueryPreprocessingStep(step="abbreviation_expansion", result=expanded)
+            )
 
     # --- Behördensprache/Amtsdeutsch-Synonyme (nach Abkürzungen, vor Schreibvarianten) ---
-    behoerdensprache_expanded = False
-    behoerden_expanded_query_str: Optional[str] = None
     if req.normalize_behoerdensprache and PC.behoerden_normalizer is not None:
         behoerden_expanded, behoerdensprache_expanded = PC.behoerden_normalizer.expand_query(query_for_retrieval)
         if behoerdensprache_expanded:
             logger.info("Behördensprache erweitert: '%s' -> '%s'", query_for_retrieval, behoerden_expanded)
-            behoerden_expanded_query_str = behoerden_expanded
             query_for_retrieval = behoerden_expanded
+            preprocessing_applied.append(
+                QueryPreprocessingStep(step="behoerdensprache_expansion", result=behoerden_expanded)
+            )
+
+    # --- Schreibvarianten-Normalisierung (nach Abkürzungen, vor Retrieval) ---
+    if req.normalize_spelling_variants and PC.variant_normalizer is not None:
+        normalized, variants_normalized = PC.variant_normalizer.expand_query(query_for_retrieval)
+        if variants_normalized:
+            logger.info("Schreibvarianten normalisiert: '%s' -> '%s'", query_for_retrieval, normalized)
+            query_for_retrieval = normalized
+            preprocessing_applied.append(
+                QueryPreprocessingStep(step="spelling_variant_normalization", result=normalized)
+            )
 
     # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
     allowed_ids = get_allowed_doc_ids(
@@ -790,12 +1007,8 @@ def search(req: SearchRequest):
             base=req.base,
             num_candidates_after_filter=0,
             results=[],
-            corrected_query=corrected_query if spelling_corrected else None,
-            spelling_corrected=spelling_corrected,
-            expanded_query=expanded_query_str,
-            abbreviations_expanded=abbreviations_expanded,
-            behoerdensprache_expanded_query=behoerden_expanded_query_str,
-            behoerdensprache_expanded=behoerdensprache_expanded,
+            final_query=query_for_retrieval,
+            preprocessing_applied=preprocessing_applied,
         )
 
     # --- Pipeline zusammenbauen (BM25 / Dense / RRF / Alpha / XGB + Modifier) ---
@@ -809,17 +1022,13 @@ def search(req: SearchRequest):
         normalize_before_kg=req.normalize_scores,
     )
 
-    # Wichtig: hier wird die ggf. korrigierte Query verwendet, nicht req.query.
+    # Wichtig: hier wird die ggf. korrigierte/erweiterte Query verwendet, nicht req.query.
     raw_results = pipeline.search(
         query_for_retrieval, k=req.top_k, allowed_ids=allowed_ids, return_scores=True
     )
 
     results = [
-        SearchResultItem(
-            doc_id=doc_id,
-            title=PC.corpus.get(doc_id, {}).get("title"),
-            score=float(score),
-        )
+        build_result_item(doc_id, score, PC.corpus, req.include_document_details)
         for doc_id, score in raw_results
     ]
 
@@ -828,10 +1037,6 @@ def search(req: SearchRequest):
         base=req.base,
         num_candidates_after_filter=len(allowed_ids) if allowed_ids is not None else len(PC.corpus),
         results=results,
-        corrected_query=corrected_query if spelling_corrected else None,
-        spelling_corrected=spelling_corrected,
-        expanded_query=expanded_query_str,
-        abbreviations_expanded=abbreviations_expanded,
-        behoerdensprache_expanded_query=behoerden_expanded_query_str,
-        behoerdensprache_expanded=behoerdensprache_expanded,
+        final_query=query_for_retrieval,
+        preprocessing_applied=preprocessing_applied,
     )
