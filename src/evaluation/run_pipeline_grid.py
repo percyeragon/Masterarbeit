@@ -48,7 +48,18 @@ from src.rerank.ltr_dataset import LTRDatasetBuilder
 from src.rerank.xgb_fusion import XGBFusionModel
 
 from src.evaluation.evaluators import evaluate_model
-from src.evaluation.plots import plot_metrics, plot_delta_effects, plot_heatmap, plot_radar, plot_component_importance
+from src.evaluation.plots import (
+    plot_metrics,
+    plot_delta_effects,
+    plot_heatmap,
+    plot_radar,
+    plot_component_importance,
+    plot_top_n_ranking,
+    plot_metric_correlation,
+    plot_precision_recall_scatter,
+    plot_metric_distribution,
+    plot_ablation_stacked,
+)
 
 
 ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
@@ -378,6 +389,10 @@ def main():
 
         rows.append({
             "model": tag,
+            "pp": use_pp,
+            "qe": use_qe,
+            "kg": use_kg,
+            "ce": use_ce,
             **metrics
         })
 
@@ -421,6 +436,42 @@ def main():
         df,
         save_path=str(RESULT_DIR / "grid_plot_radar.png")
     )
+
+    plot_top_n_ranking(
+        df,
+        metric="nDCG@10",
+        top_n=10,
+        save_path=str(RESULT_DIR / "grid_plot_top10_ndcg.png")
+    )
+
+    plot_metric_correlation(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_metric_correlation.png")
+    )
+
+    plot_precision_recall_scatter(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_precision_recall_scatter.png")
+    )
+
+    plot_metric_distribution(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_metric_distribution.png")
+    )
+
+    # component_importance und ablation_stacked benötigen die booleschen
+    # pp/qe/kg/ce-Spalten, die oben beim Bauen der rows mit aufgenommen wurden
+    plot_component_importance(
+        df,
+        save_path=str(RESULT_DIR / "grid_plot_component_importance.png")
+    )
+
+    for metric in ["Precision@10", "Recall@10", "F1@10", "MRR@10", "nDCG@10"]:
+        plot_ablation_stacked(
+            df,
+            metric=metric,
+            save_path=str(RESULT_DIR / f"grid_plot_ablation_stacked_{metric.replace('@', '_')}.png")
+        )
 
     print("\nAll plots generated.")
 
