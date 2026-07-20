@@ -84,6 +84,7 @@ import numpy as np
 import pgeocode
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from datetime import datetime
 
 from src.retrieval.bm25_retrieval import BM25Retriever
 from src.retrieval.dense_retrieval import DenseRetriever
@@ -191,6 +192,16 @@ class SearchRequest(BaseModel):
     use_ce: bool = False
     normalize_scores: bool = False
     alpha: float = 0.2
+    sort_by: Literal["relevance", "recency", "distance"] = Field(
+        default="relevance",
+        description=(
+            "Sortierung der Ergebnisse: 'relevance' (Pipeline-Score, Default), "
+            "'recency' (neueste Veröffentlichung zuerst) oder 'distance' "
+            "(nächstgelegener Einsatzort zuerst — erfordert filters.plz_oder_ort). "
+            "Dokumente ohne Sortierwert (kein Datum / keine auflösbare Distanz) "
+            "landen am Ende statt den Request scheitern zu lassen."
+        ),
+    )
     correct_spelling: bool = Field(
         default=True, description="Rechtschreibfehler in der Query vor dem Retrieval automatisch korrigieren"
     )
@@ -241,6 +252,7 @@ class SearchResultItem(BaseModel):
     doc_id: str
     title: Optional[str] = None
     score: float
+    distance_km: Optional[float] = None
     details: Optional[DocumentDetails] = None
 
 
@@ -341,6 +353,70 @@ def haversine_km(lat1: float, lon1: float, lat2_arr: np.ndarray, lon2_arr: np.nd
     dlon = lon2_r - lon1_r
     a = np.sin(dlat / 2) ** 2 + np.cos(lat1_r) * np.cos(lat2_r) * np.sin(dlon / 2) ** 2
     return R * 2 * np.arcsin(np.sqrt(a))
+
+_VEROEFFENTLICHT_AM_FORMATS = ("%Y-%m-%d", "%d.%m.%Y", "%Y-%m-%dT%H:%M:%S")
+
+
+def _parse_veroeffentlicht_am(raw: Optional[str]) -> Optional[datetime]:
+    """Robustes Parsing für veroeffentlicht_am -- Format aus der Interamt-API ist nicht 100% garantiert."""
+    if not raw or not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    for fmt in _VEROEFFENTLICHT_AM_FORMATS:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _compute_min_distances_km(
+    ref_lat: float,
+    ref_lon: float,
+    doc_lats: np.ndarray,
+    doc_lons: np.ndarray,
+    doc_ids_with_geo: List[str],
+) -> Dict[str, float]:
+    """
+    Minimale Distanz je doc_id zum Referenzpunkt. Ein Job kann mehrere
+    Einsatzorte (= mehrere Einträge im Geo-Cache) haben -- hier zählt
+    jeweils der nächstgelegene.
+    """
+    if len(doc_ids_with_geo) == 0:
+        return {}
+    dists = haversine_km(ref_lat, ref_lon, doc_lats, doc_lons)
+    min_dist: Dict[str, float] = {}
+    for doc_id, d in zip(doc_ids_with_geo, dists):
+        d = float(d)
+        if doc_id not in min_dist or d < min_dist[doc_id]:
+            min_dist[doc_id] = d
+    return min_dist
+
+
+def _sort_results(results: List[SearchResultItem], sort_by: str, corpus: dict) -> List[SearchResultItem]:
+    """
+    Sortiert die (bereits nach Pipeline-Score geordneten) Ergebnisse ggf. um.
+    'relevance' lässt die Reihenfolge unverändert -- Score-Ranking bleibt
+    Aufgabe der Pipeline. Dokumente ohne den jeweiligen Sortierwert
+    rutschen ans Ende, statt den Request scheitern zu lassen.
+    """
+    if sort_by == "relevance":
+        return results
+
+    if sort_by == "recency":
+        def _key(item: SearchResultItem):
+            dt = _parse_veroeffentlicht_am(corpus.get(item.doc_id, {}).get(FIELD_VEROEFFENTLICHT_AM))
+            # (kein Datum -> ans Ende), sonst neuestes zuerst
+            return (dt is None, -dt.timestamp() if dt else 0.0)
+        return sorted(results, key=_key)
+
+    if sort_by == "distance":
+        def _key(item: SearchResultItem):
+            # (keine Distanz -> ans Ende), sonst nächstgelegen zuerst
+            return (item.distance_km is None, item.distance_km if item.distance_km is not None else float("inf"))
+        return sorted(results, key=_key)
+
+    raise HTTPException(status_code=400, detail=f"Unbekannter sort_by-Wert: {sort_by}")
 
 
 # =====================================================
@@ -751,15 +827,21 @@ def build_document_details(doc: dict) -> Optional[DocumentDetails]:
     return details
 
 
-def build_result_item(doc_id: str, score: float, corpus: dict, include_details: bool) -> SearchResultItem:
+def build_result_item(
+    doc_id: str,
+    score: float,
+    corpus: dict,
+    include_details: bool,
+    distance_km: Optional[float] = None,
+) -> SearchResultItem:
     doc = corpus.get(doc_id, {})
     return SearchResultItem(
         doc_id=doc_id,
         title=doc.get("title"),
         score=float(score),
+        distance_km=round(distance_km, 1) if distance_km is not None else None,
         details=build_document_details(doc) if include_details else None,
     )
-
 
 # =====================================================
 # FASTAPI APP
@@ -946,11 +1028,30 @@ def evaluate_grid(req: EvaluateGridRequest):
         results=results,
     )
 
-
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest):
     if not PC.corpus:
         raise HTTPException(status_code=503, detail="Service noch nicht vollständig initialisiert.")
+
+    # --- Referenzpunkt für Distanz (unabhängig von max_distance_km, da auch
+    #     sort_by='distance' ohne Radius-Filter funktionieren soll) ---
+    ref_latlon = None
+    if req.filters and req.filters.plz_oder_ort:
+        ref_latlon = resolve_to_latlon(req.filters.plz_oder_ort)
+        if ref_latlon is None:
+            logger.warning("PLZ/Ort '%s' konnte nicht aufgelöst werden.", req.filters.plz_oder_ort)
+
+    if req.sort_by == "distance" and ref_latlon is None:
+        raise HTTPException(
+            status_code=400,
+            detail="sort_by='distance' erfordert einen auflösbaren filters.plz_oder_ort.",
+        )
+
+    distances_km: Dict[str, float] = {}
+    if ref_latlon is not None:
+        distances_km = _compute_min_distances_km(
+            ref_latlon[0], ref_latlon[1], PC.doc_lats, PC.doc_lons, PC.doc_ids_with_geo
+        )
 
     query_for_retrieval = req.query
     preprocessing_applied: List[QueryPreprocessingStep] = []
@@ -1028,9 +1129,14 @@ def search(req: SearchRequest):
     )
 
     results = [
-        build_result_item(doc_id, score, PC.corpus, req.include_document_details)
+        build_result_item(
+            doc_id, score, PC.corpus, req.include_document_details, distances_km.get(doc_id)
+        )
         for doc_id, score in raw_results
     ]
+
+    # --- Nachträgliche Sortierung nach Aktualität/Entfernung (Default: Relevanz-Ranking der Pipeline bleibt erhalten) ---
+    results = _sort_results(results, req.sort_by, PC.corpus)
 
     return SearchResponse(
         query=req.query,
