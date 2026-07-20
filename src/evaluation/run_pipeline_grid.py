@@ -2,7 +2,7 @@
 Grid Evaluation für Retrieval Pipeline Kombinationen (sauber, single-process).
 
 - testet alle Kombinationen aus BM25 / Dense / RRF / Alpha / XGB
-- kombiniert mit QE / KG / CE
+- kombiniert mit Preprocessing / QE / KG / CE
 - speichert Grid-Results + Plots
 """
 
@@ -23,6 +23,15 @@ from src.retrieval.kg_reranker import KGReranker
 from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 from src.retrieval.query_expansion import QueryExpander
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
+
+# --- Query-Preprocessing-Komponenten -------------------------------
+# Identische Komponenten/Reihenfolge wie im /search-Endpoint von
+# rest_service.py.
+from src.retrieval.spell_correction import SpellCorrector
+from src.retrieval.abbreviation_expansion import AbbreviationExpander
+from src.retrieval.spelling_variants import SpellingVariantNormalizer
+from src.retrieval.behoerden_normalizer import BehoerdenNormalizer
+from src.retrieval.compound_splitter import CompoundSplitter
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -56,6 +65,12 @@ XGB_MODEL_PATH = MODELS_DIR / "xgb_fusion.json"
 DENSE_CACHE_PATH = MODELS_DIR / "dense_embeddings.npy"
 SEMANTIC_KG_CACHE_DIR = MODELS_DIR / "semantic_skill_cache"
 
+# Preprocessing-Konfigs (identisch zu rest_service.py)
+ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
+VARIANT_CONFIG_PATH = Path("config/spelling_variants.json")
+BEHOERDEN_CONFIG_PATH = Path("config/behoerdensprache.json")
+COMPOUND_DICT_PATH = Path("config/compound_dictionary.json")
+
 
 # =====================================================
 # DATA LOADING
@@ -78,6 +93,77 @@ def load_qrels(path):
             qid, docid, score = line.strip().split("\t")
             qrels.setdefault(qid, {})[docid] = float(score)
     return qrels
+
+
+# =====================================================
+# QUERY PREPROCESSING
+# =====================================================
+# Reihenfolge und Methodennamen 1:1 wie im /search-Endpoint von
+# rest_service.py: spell_corrector.correct() und
+# abbreviation_expander.expand() haben eine andere Signatur als die
+# übrigen drei Komponenten (expand_query()) -- alle liefern aber
+# (neuer_text, wurde_veraendert: bool), daher hier über Callables
+# vereinheitlicht statt über ein gemeinsames Interface.
+#
+# Reihenfolge: Rechtschreibkorrektur -> Abkürzungen -> Behördensprache
+# -> Schreibvarianten -> Komposita-Splitting.
+
+class QueryPreprocessor:
+
+    def __init__(self, steps):
+        """steps: Liste von (name: str, fn: Callable[[str], tuple[str, bool]])"""
+        self.steps = steps
+
+    def preprocess(self, text):
+        applied = []
+        current = text
+        for name, step_fn in self.steps:
+            current, was_applied = step_fn(current)
+            if was_applied:
+                applied.append(name)
+        return current, applied
+
+    def preprocess_queries(self, queries: dict) -> dict:
+        """Gibt ein neues queries-dict mit vorverarbeitetem 'text' zurück.
+        Der Originaltext bleibt unter '_original_text' erhalten, die
+        angewendeten Schritte unter '_preprocessing_applied' -- praktisch
+        fürs Debugging / für den per_query Export.
+        """
+        out = {}
+        for qid, item in queries.items():
+            new_item = dict(item)
+            processed_text, applied = self.preprocess(item["text"])
+            new_item["text"] = processed_text
+            new_item["_original_text"] = item["text"]
+            new_item["_preprocessing_applied"] = applied
+            out[qid] = new_item
+        return out
+
+
+def build_query_preprocessor(corpus: dict) -> QueryPreprocessor:
+    spell_corrector = SpellCorrector(corpus)
+    abbreviation_expander = AbbreviationExpander(
+        custom_path=ABBREVIATION_CONFIG_PATH if ABBREVIATION_CONFIG_PATH.exists() else None
+    )
+    behoerden_normalizer = BehoerdenNormalizer(
+        custom_path=BEHOERDEN_CONFIG_PATH if BEHOERDEN_CONFIG_PATH.exists() else None
+    )
+    variant_normalizer = SpellingVariantNormalizer(
+        custom_path=VARIANT_CONFIG_PATH if VARIANT_CONFIG_PATH.exists() else None
+    )
+    compound_splitter = CompoundSplitter(
+        corpus,
+        custom_path=COMPOUND_DICT_PATH if COMPOUND_DICT_PATH.exists() else None,
+    )
+
+    steps = [
+        ("spelling_correction", spell_corrector.correct),
+        ("abbreviation_expansion", abbreviation_expander.expand),
+        ("behoerdensprache_expansion", behoerden_normalizer.expand_query),
+        ("spelling_variant_normalization", variant_normalizer.expand_query),
+        ("compound_splitting", compound_splitter.expand_query),
+    ]
+    return QueryPreprocessor(steps)
 
 
 # =====================================================
@@ -128,6 +214,7 @@ def main():
 
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--bases", nargs="+", default=ALL_BASES)
+    parser.add_argument("--skip-preprocessing", action="store_true")
     parser.add_argument("--skip-qe", action="store_true")
     parser.add_argument("--skip-kg", action="store_true")
     parser.add_argument("--skip-ce", action="store_true")
@@ -175,6 +262,14 @@ def main():
             corpus=corpus,
             doc_ids=bm25.doc_ids
         )
+
+    query_preprocessor = None
+    preprocessed_queries = None
+    if not args.skip_preprocessing:
+        print("Initializing Query Preprocessing (Spell Correction, "
+              "Abbreviation Expansion, Spelling Variants, Behörden-Normalisierung)...")
+        query_preprocessor = build_query_preprocessor(corpus)
+        preprocessed_queries = query_preprocessor.preprocess_queries(queries)
 
     print("Initializing Semantic Skill KG (cache:", SEMANTIC_KG_CACHE_DIR, ")...")
     kg = SemanticSkillKG(corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
@@ -239,11 +334,12 @@ def main():
     # COMBINATIONS
     # =====================================================
 
+    pp_opts = [False] if (args.skip_preprocessing or query_preprocessor is None) else [False, True]
     qe_opts = [False] if (args.skip_qe or query_expander is None) else [False, True]
     kg_opts = [False] if (args.skip_kg or kg_reranker is None) else [False, True]
     ce_opts = [False] if (args.skip_ce or ce_reranker is None) else [False, True]
 
-    combos = list(itertools.product(args.bases, qe_opts, kg_opts, ce_opts))
+    combos = list(itertools.product(args.bases, pp_opts, qe_opts, kg_opts, ce_opts))
 
     print(f"\nRunning {len(combos)} combinations...\n")
 
@@ -256,7 +352,9 @@ def main():
     # EVAL LOOP
     # =====================================================
 
-    for base, use_qe, use_kg, use_ce in combos:
+    for base, use_pp, use_qe, use_kg, use_ce in combos:
+
+        active_queries = preprocessed_queries if use_pp else queries
 
         pipeline = ComponentPipeline(
             scorer=make_scorer(base),
@@ -268,12 +366,12 @@ def main():
             normalize_before_kg=args.normalize_scores,
         )
 
-        tag = pipeline.name
+        tag = pipeline.name + ("+pp" if use_pp else "")
         print("->", tag)
 
         metrics, per_query = evaluate_model(
             pipeline.search,
-            queries,
+            active_queries,
             qrels,
             k=args.k
         )
@@ -322,7 +420,7 @@ def main():
     plot_radar(
         df,
         save_path=str(RESULT_DIR / "grid_plot_radar.png")
-    )   
+    )
 
     print("\nAll plots generated.")
 

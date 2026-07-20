@@ -98,6 +98,7 @@ from src.retrieval.spell_correction import SpellCorrector
 from src.retrieval.abbreviation_expansion import AbbreviationExpander
 from src.retrieval.spelling_variants import SpellingVariantNormalizer
 from src.retrieval.behoerden_normalizer import BehoerdenNormalizer
+from src.retrieval.compound_splitter import CompoundSplitter
 
 from src.retrieval.pipeline import (
     BM25Scorer,
@@ -128,6 +129,7 @@ SEMANTIC_KG_CACHE_DIR = Path("models/semantic_skill_cache")
 ABBREVIATION_CONFIG_PATH = Path("config/abbreviations.json")
 VARIANT_CONFIG_PATH = Path("config/spelling_variants.json")
 BEHOERDEN_CONFIG_PATH = Path("config/behoerdensprache.json")
+COMPOUND_DICT_PATH = Path("config/compound_dictionary.json")
 
 # Seit der Erweiterung von transform_dtag_to_beir.py schreibt corpus.jsonl
 # diese Felder als echte JSON-Keys (zusätzlich zum unveränderten "text").
@@ -217,6 +219,7 @@ class SearchRequest(BaseModel):
         default=True,
         description="Amtsdeutsch-Begriffe (Tätigkeitsmerkmale, Sachbearbeitung, ...) um Klartext-Synonyme ergänzen und umgekehrt",
     )
+    split_compounds: bool = True
     include_document_details: bool = Field(
         default=True,
         description="Zusätzliche Dokument-Metadaten (Dienststelle, Bereich, Dienstort, Bewerbungsfrist, Snippet, ...) in den Ergebnissen mitliefern",
@@ -533,6 +536,7 @@ class PipelineComponents:
     abbreviation_expander: Optional[AbbreviationExpander] = None
     variant_normalizer: Optional[SpellingVariantNormalizer] = None
     behoerden_normalizer: Optional[BehoerdenNormalizer] = None
+    compound_splitter: Optional[CompoundSplitter] = None
     doc_lats: np.ndarray = np.array([])
     doc_lons: np.ndarray = np.array([])
     doc_ids_with_geo: List[str] = []
@@ -653,6 +657,12 @@ def build_pipeline_components() -> PipelineComponents:
     logger.info("Initialisiere Schreibweisen-Normalisierung ...")
     new_pc.variant_normalizer = SpellingVariantNormalizer(
         custom_path=VARIANT_CONFIG_PATH if VARIANT_CONFIG_PATH.exists() else None
+    )
+
+    logger.info("Initialisiere Komposita-Splitter ...")
+    new_pc.compound_splitter = CompoundSplitter(
+        new_pc.corpus,
+        custom_path=COMPOUND_DICT_PATH if COMPOUND_DICT_PATH.exists() else None,
     )
 
     # Queries/Qrels sind nur für die /evaluate-Endpoints relevant und
@@ -1094,6 +1104,14 @@ def search(req: SearchRequest):
             query_for_retrieval = normalized
             preprocessing_applied.append(
                 QueryPreprocessingStep(step="spelling_variant_normalization", result=normalized)
+            )
+
+    if req.split_compounds and PC.compound_splitter is not None:
+        split_result, compounds_split = PC.compound_splitter.expand_query(query_for_retrieval)
+        if compounds_split:
+            query_for_retrieval = split_result
+            preprocessing_applied.append(
+                QueryPreprocessingStep(step="compound_splitting", result=split_result)
             )
 
     # --- Pre-Filter (PLZ/Ort, Dienstverhältnis, Bereich, ...) ---
