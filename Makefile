@@ -7,7 +7,7 @@ DATA_DIR := data/processed
 # Transform scripts
 TRANSFORM_MIXED := src.transform_data.transform_interamt_jobs_mixed_queries
 TRANSFORM_EXPERT := src.transform_data.transform_interamt_jobs_expert_queries
-SPLIT_QRELS_SCRIPT := scripts.split_qrels
+SPLIT_QRELS_SCRIPT := src.scripts.split_qrels
 
 # Evaluation scripts
 RUN_SCRIPT := src.evaluation.run_experiments

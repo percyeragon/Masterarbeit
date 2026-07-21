@@ -252,7 +252,8 @@ def main():
     print("Loading data...")
     corpus = load_jsonl(dataset_path / "corpus.jsonl")
     queries = load_jsonl(dataset_path / "queries.jsonl")
-    qrels = load_qrels(dataset_path / "qrels" / "test.tsv")
+    qrels_train = load_qrels(dataset_path / "qrels" / "train.tsv")
+    qrels_test = load_qrels(dataset_path / "qrels" / "test.tsv")
 
     needs_dense = any(b in {"dense", "rrf", "alpha", "xgb"} for b in args.bases)
 
@@ -308,10 +309,10 @@ def main():
                 bm25=bm25,
                 dense=dense,
                 corpus=corpus,
-                qrels=qrels
+                qrels=qrels_train
             )
-            X, y, group = builder.build(queries, candidate_k=50)
-
+            train_queries = {qid: q for qid, q in queries.items() if qid in qrels_train}
+            X, y, group = builder.build(train_queries, candidate_k=50)
             model.train(X, y, group=group)
 
             print(f"Saving XGB model to {XGB_MODEL_PATH} ...")
@@ -383,7 +384,7 @@ def main():
         metrics, per_query = evaluate_model(
             pipeline.search,
             active_queries,
-            qrels,
+            qrels_test,
             k=args.k
         )
 
