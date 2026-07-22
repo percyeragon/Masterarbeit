@@ -81,6 +81,7 @@ def plot_delta_effects(
                 .replace("+kg", "")
                 .replace("+qe", "")
                 .replace("+ce", "")
+                .replace("+pp", "")  # NEU: sonst "bm25" und "bm25+pp" verschiedene Gruppen
             ),
             "kg": "+kg" in model,
             "qe": "+qe" in model,
@@ -658,6 +659,255 @@ def plot_ablation_stacked(
 
     print(f"[OK] Saved stacked ablation plot to {save_path}")
 
+# =====================================================
+# NEU: PREPROCESSING (PP) GAIN
+# =====================================================
+def plot_preprocessing_gain(df, metric="nDCG@10", save_path=None):
+    """Analog zu plot_delta_effects, aber für den Preprocessing-Flag (pp)
+    statt qe/kg: zeigt den mittleren Zugewinn durch Query-Preprocessing
+    pro Basiskonfiguration (Base-Retriever + qe/kg/ce-Zustand). Schließt
+    die Lücke, dass pp bisher in keinem Plot separat sichtbar war."""
+
+    if save_path is None:
+        save_path = f"results/plots/pp_gain_{metric.replace('@', '_')}.png"
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    if "pp" not in df.columns:
+        print("[WARN] No 'pp' column found, skipping preprocessing gain plot")
+        return
+
+    df = df.copy()
+    other_flags = [c for c in ["qe", "kg", "ce"] if c in df.columns]
+
+    df["_base_no_pp"] = df["model"].str.replace("+pp", "", regex=False)
+    group_cols = ["_base_no_pp"] + other_flags
+
+    pp_true = df[df["pp"] == True].set_index(group_cols)[metric]
+    pp_false = df[df["pp"] == False].set_index(group_cols)[metric]
+
+    common = pp_true.index.intersection(pp_false.index)
+
+    if len(common) == 0:
+        print(f"[WARN] No matching pp/no-pp pairs found for {metric}")
+        return
+
+    delta = pp_true.loc[common] - pp_false.loc[common]
+    labels = [
+        "+".join(str(v) for v in idx) if isinstance(idx, tuple) else str(idx)
+        for idx in common
+    ]
+
+    x = np.arange(len(common))
+    colors = ["#2ca02c" if v >= 0 else "#d62728" for v in delta.values]
+
+    plt.figure(figsize=(12, 6))
+    plt.bar(x, delta.values, color=colors)
+    plt.axhline(0, color="black", linewidth=1)
+    plt.xticks(x, labels, rotation=45, ha="right")
+    plt.ylabel(f"Δ {metric}")
+    plt.title(f"Preprocessing-Zugewinn ({metric})")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"[OK] Saved preprocessing gain plot to {save_path}")
+
+
+# =====================================================
+# NEU: PER-QUERY WIN/LOSS-VERTEILUNG
+# =====================================================
+def plot_win_loss_distribution(
+    baseline_per_query,
+    model_per_query,
+    metric="nDCG@10",
+    baseline_name="Baseline",
+    model_name="Best Model",
+    save_path="results/plots/win_loss_distribution.png",
+):
+    """Histogramm der Per-Query-Differenzen (model - baseline). Zeigt, auf
+    wie vielen Queries die Pipeline tatsächlich gewinnt/verliert, statt nur
+    den gemittelten Score zu vergleichen -- ein Modell kann im Mittel besser
+    sein und trotzdem auf vielen Einzelqueries schlechter."""
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    common_qids = sorted(set(baseline_per_query) & set(model_per_query))
+
+    if not common_qids:
+        print("[WARN] No common query IDs between baseline and model per-query results")
+        return
+
+    diffs = np.sort(np.array([
+        model_per_query[qid][metric] - baseline_per_query[qid][metric]
+        for qid in common_qids
+    ]))
+
+    wins = int((diffs > 0).sum())
+    losses = int((diffs < 0).sum())
+    ties = int((diffs == 0).sum())
+
+    colors = ["#d62728" if d < 0 else ("#7f7f7f" if d == 0 else "#2ca02c") for d in diffs]
+
+    plt.figure(figsize=(10, 6))
+    plt.bar(range(len(diffs)), diffs, color=colors)
+    plt.axhline(0, color="black", linewidth=1)
+    plt.xlabel("Queries (sortiert nach Δ)")
+    plt.ylabel(f"Δ {metric} ({model_name} − {baseline_name})")
+    plt.title(
+        f"Per-Query Win/Loss: {model_name} vs. {baseline_name}\n"
+        f"(Wins: {wins}, Losses: {losses}, Ties: {ties}, n={len(diffs)})"
+    )
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"[OK] Saved win/loss distribution plot to {save_path}")
+
+
+# =====================================================
+# NEU: STATISTISCHE SIGNIFIKANZ (BOOTSTRAP)
+# =====================================================
+def plot_significance(
+    baseline_per_query,
+    model_per_query,
+    metric="nDCG@10",
+    baseline_name="Baseline",
+    model_name="Best Model",
+    n_bootstrap=10000,
+    seed=42,
+    save_path="results/plots/significance.png",
+):
+    """Bootstrap-Konfidenzintervall für die mittlere Per-Query-Differenz
+    (model - baseline), plus paired t-test p-Wert falls scipy verfügbar.
+    Beantwortet 'ist der Unterschied signifikant oder Rauschen?' -- die
+    Mittelwerte allein zeigen das nicht."""
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    common_qids = sorted(set(baseline_per_query) & set(model_per_query))
+
+    if not common_qids:
+        print("[WARN] No common query IDs between baseline and model per-query results")
+        return
+
+    diffs = np.array([
+        model_per_query[qid][metric] - baseline_per_query[qid][metric]
+        for qid in common_qids
+    ])
+
+    rng = np.random.default_rng(seed)
+    n = len(diffs)
+    boot_means = np.array([
+        rng.choice(diffs, size=n, replace=True).mean()
+        for _ in range(n_bootstrap)
+    ])
+
+    ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
+    mean_diff = diffs.mean()
+
+    p_value = None
+    try:
+        from scipy import stats as scipy_stats
+        _, p_value = scipy_stats.ttest_rel(
+            [model_per_query[qid][metric] for qid in common_qids],
+            [baseline_per_query[qid][metric] for qid in common_qids],
+        )
+    except ImportError:
+        pass
+
+    title = (
+        f"Bootstrap-Verteilung der mittleren Δ{metric}\n"
+        f"({model_name} vs. {baseline_name}, n_bootstrap={n_bootstrap})"
+    )
+    if p_value is not None:
+        title += f"\npaired t-test p = {p_value:.4g}"
+
+    plt.figure(figsize=(9, 6))
+    plt.hist(boot_means, bins=50, color="#1f77b4", alpha=0.8)
+    plt.axvline(mean_diff, color="black", linewidth=2, label=f"Mittelwert Δ = {mean_diff:.4f}")
+    plt.axvline(ci_low, color="red", linestyle="--", linewidth=1.5, label=f"95%-CI [{ci_low:.4f}, {ci_high:.4f}]")
+    plt.axvline(ci_high, color="red", linestyle="--", linewidth=1.5)
+    plt.axvline(0, color="gray", linewidth=1)
+
+    plt.title(title)
+    plt.xlabel(f"Mittlere Δ{metric}")
+    plt.ylabel("Häufigkeit (Bootstrap-Resamples)")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"[OK] Saved significance plot to {save_path}")
+
+
+# =====================================================
+# NEU: PARETO-PLOT (KOMPLEXITÄT VS. SCORE)
+# =====================================================
+def plot_pareto_complexity(
+    df,
+    metric="nDCG@10",
+    component_cols=None,
+    save_path="results/plots/pareto_complexity.png",
+):
+    """Anzahl aktiver Komponenten (pp/qe/kg/ce) vs. Score, mit markierter
+    Pareto-Front der nicht-dominierten Konfigurationen -- nützlich für die
+    Diskussion, ab welchem Punkt zusätzliche Komplexität sich nicht mehr
+    lohnt."""
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    if component_cols is None:
+        component_cols = [c for c in ["pp", "qe", "kg", "ce"] if c in df.columns]
+
+    if not component_cols:
+        print("[WARN] No component flag columns found, skipping pareto plot")
+        return
+
+    plot_df = df.copy()
+    plot_df["n_components"] = plot_df[component_cols].sum(axis=1)
+
+    # Nur der beste Score pro Komplexitätsstufe zählt für die Front
+    best_per_n = (
+        plot_df.sort_values(metric, ascending=False)
+        .groupby("n_components", as_index=False)
+        .first()
+    )
+
+    front_rows = []
+    best_so_far = -np.inf
+    for _, row in best_per_n.sort_values("n_components").iterrows():
+        if row[metric] > best_so_far:
+            front_rows.append(row)
+            best_so_far = row[metric]
+    front_df = pd.DataFrame(front_rows)
+
+    plt.figure(figsize=(9, 7))
+    plt.scatter(
+        plot_df["n_components"], plot_df[metric],
+        color="#7f7f7f", alpha=0.5, label="Alle Konfigurationen"
+    )
+    plt.plot(
+        front_df["n_components"], front_df[metric],
+        color="#d62728", marker="o", linewidth=2, label="Pareto-Front"
+    )
+
+    for _, row in front_df.iterrows():
+        plt.annotate(
+            row["model"],
+            (row["n_components"], row[metric]),
+            fontsize=7, xytext=(4, 4), textcoords="offset points"
+        )
+
+    plt.xlabel("Anzahl aktiver Komponenten (pp/qe/kg/ce)")
+    plt.ylabel(metric)
+    plt.title(f"Komplexität vs. {metric}: Pareto-Front")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"[OK] Saved pareto complexity plot to {save_path}")
 
 # =====================================================
 # ALLE PLOTS AUF EINMAL ERZEUGEN

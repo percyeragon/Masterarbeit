@@ -13,6 +13,7 @@ SPLIT_QRELS_SCRIPT := src.scripts.split_qrels
 RUN_SCRIPT := src.evaluation.run_experiments
 RUN_PIPELINE_SCRIPT := src.evaluation.run_pipeline_experiment
 RUN_GRID_SCRIPT := src.evaluation.run_pipeline_grid
+PLOT_GRID_SCRIPT := src.evaluation.plot_grid_results
 
 # Default dataset sizes
 SIZE ?= full
@@ -24,6 +25,9 @@ SEED ?= 42
 # Component-test defaults
 DATASET ?= natural
 BASE ?= bm25
+
+# Plot-only defaults (siehe 'plots'-Target)
+RESULTS_DIR ?= results/components
 
 # REST Service
 API_MODULE := src.api.rest_service:app
@@ -49,7 +53,7 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-mixed transform-expert natural keyword mixed component grid split-qrels serve train-xgb clean
+.PHONY: help setup transform-mixed transform-expert natural keyword mixed component grid split-qrels serve train-xgb plots clean
 
 help:
 	@echo "Targets:"
@@ -61,6 +65,7 @@ help:
 	@echo "  make mixed SIZE=1000"
 	@echo "  make component DATASET=natural BASE=bm25 [QE=1] [KG=1] [CE=1] [NORM=1] [TAG=...] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make grid DATASET=natural [BASES=\"bm25 dense\"] [SKIP_QE=1] [SKIP_KG=1] [SKIP_CE=1] [NORM=1] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
+	@echo "  make plots [RESULTS_DIR=results/components]  (Plots aus vorhandenen Grid-Ergebnissen neu erzeugen, ohne Retrieval)"
 	@echo "  make split-qrels DATASET=expert [TEST_FRAC=0.2] [SEED=42]  (manuell neu splitten, ohne neu zu transformieren)"
 	@echo "  make serve [PORT=8080]"
 	@echo "  make train-xgb"
@@ -137,6 +142,21 @@ grid:
 	$(PYTHON) -m $(RUN_GRID_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_interamt_$(DATASET) \
 		$(BASES_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
+
+# =====================================================
+# PLOTS ONLY (aus vorhandenen Grid-Ergebnissen, ohne Retrieval)
+# =====================================================
+# Liest grid_summary.csv + die per-Query-JSONs aus RESULTS_DIR (Standard:
+# results/components, wie von 'make grid' erzeugt) und erzeugt alle Plots
+# neu. Läuft in Sekunden statt Minuten/Stunden, da keine Retriever/Reranker
+# instanziiert werden -- praktisch beim Iterieren an src/evaluation/plots.py.
+#
+# Beispiele:
+#   make plots
+#   make plots RESULTS_DIR=results/components_expert
+plots:
+	$(PYTHON) -m $(PLOT_GRID_SCRIPT) \
+		--results-dir $(RESULTS_DIR)
 
 # =====================================================
 # QRELS SPLIT (manuell, z.B. um mit anderem TEST_FRAC/SEED neu zu splitten,

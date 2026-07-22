@@ -59,6 +59,10 @@ from src.evaluation.plots import (
     plot_precision_recall_scatter,
     plot_metric_distribution,
     plot_ablation_stacked,
+    plot_preprocessing_gain,
+    plot_win_loss_distribution,
+    plot_significance,
+    plot_pareto_complexity,
 )
 
 
@@ -175,6 +179,42 @@ def build_query_preprocessor(corpus: dict) -> QueryPreprocessor:
         ("compound_splitting", compound_splitter.expand_query),
     ]
     return QueryPreprocessor(steps)
+
+
+# =====================================================
+# PER-QUERY NORMALISIERUNG
+# =====================================================
+
+def normalize_per_query(per_query, k):
+    """evaluate_model() liefert per_query als LISTE von Dicts mit kurzen,
+    kleingeschriebenen Keys ('query_id'/'precision'/'recall'/'f1'/'mrr'/
+    'ndcg'). plot_win_loss_distribution() und plot_significance() indizieren
+    aber direkt per per_query[qid][metric] und erwarten dieselben
+    Metric-Labels wie im Summary-DataFrame (z.B. 'nDCG@10').
+
+    Ohne diese Normalisierung schlägt set(per_query) in
+    plot_win_loss_distribution mit einem TypeError fehl, weil über eine
+    Liste von (unhashbaren) Dicts statt über Dict-Keys iteriert wird --
+    und selbst danach würde metric="nDCG@10" mit einem KeyError
+    fehlschlagen, weil die per-Query-Items nur "ndcg" kennen.
+
+    Wandelt die Liste daher in ein {qid: {"Precision@10": ..., ...}}-Dict um.
+    """
+    rename = {
+        "precision": f"Precision@{k}",
+        "recall": f"Recall@{k}",
+        "f1": f"F1@{k}",
+        "mrr": f"MRR@{k}",
+        "ndcg": f"nDCG@{k}",
+    }
+    return {
+        item["query_id"]: {
+            rename.get(key, key): value
+            for key, value in item.items()
+            if key != "query_id"
+        }
+        for item in per_query
+    }
 
 
 # =====================================================
@@ -359,6 +399,7 @@ def main():
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
     rows = []
+    per_query_by_tag = {}
 
     # =====================================================
     # EVAL LOOP
@@ -388,6 +429,12 @@ def main():
             k=args.k
         )
 
+        # per_query kommt aus evaluate_model als Liste von Dicts mit
+        # kurzen Metric-Namen ('ndcg' statt 'nDCG@10') -- für die Plots
+        # unten (win/loss, significance) auf {qid: {...}} mit den
+        # Summary-Metric-Labels normalisieren. Siehe normalize_per_query().
+        per_query_normalized = normalize_per_query(per_query, args.k)
+
         rows.append({
             "model": tag,
             "pp": use_pp,
@@ -397,9 +444,11 @@ def main():
             **metrics
         })
 
+        per_query_by_tag[tag] = per_query_normalized
+
         safe = tag.replace("+", "_")
         with open(RESULT_DIR / f"{safe}.json", "w") as f:
-            json.dump(per_query, f, indent=2)
+            json.dump(per_query_normalized, f, indent=2)
 
     # =====================================================
     # SUMMARY
@@ -473,6 +522,49 @@ def main():
             metric=metric,
             save_path=str(RESULT_DIR / f"grid_plot_ablation_stacked_{metric.replace('@', '_')}.png")
         )
+
+    # =====================================================
+    # NEUE PLOTS
+    # =====================================================
+
+    plot_preprocessing_gain(
+        df,
+        metric="nDCG@10",
+        save_path=str(RESULT_DIR / "grid_plot_pp_gain.png")
+    )
+
+    plot_pareto_complexity(
+        df,
+        metric="nDCG@10",
+        save_path=str(RESULT_DIR / "grid_plot_pareto.png")
+    )
+
+    # Baseline = reines bm25 ohne jeden Modifier (falls in den Kombinationen enthalten)
+    baseline_tag = "bm25" if "bm25" in per_query_by_tag else df.sort_values("nDCG@10").iloc[0]["model"]
+    best_tag = df.sort_values("nDCG@10", ascending=False).iloc[0]["model"]
+
+    if baseline_tag in per_query_by_tag and best_tag in per_query_by_tag and baseline_tag != best_tag:
+        plot_win_loss_distribution(
+            baseline_per_query=per_query_by_tag[baseline_tag],
+            model_per_query=per_query_by_tag[best_tag],
+            metric="nDCG@10",
+            baseline_name=baseline_tag,
+            model_name=best_tag,
+            save_path=str(RESULT_DIR / "grid_plot_win_loss.png")
+        )
+
+        plot_significance(
+            baseline_per_query=per_query_by_tag[baseline_tag],
+            model_per_query=per_query_by_tag[best_tag],
+            metric="nDCG@10",
+            baseline_name=baseline_tag,
+            model_name=best_tag,
+            save_path=str(RESULT_DIR / "grid_plot_significance.png")
+        )
+    else:
+        print(
+            "[WARN] Baseline oder bestes Modell nicht in per_query_by_tag gefunden — Win/Loss & Signifikanz übersprungen")
+
 
     print("\nAll plots generated.")
 
