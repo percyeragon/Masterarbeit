@@ -14,6 +14,7 @@ RUN_SCRIPT := src.evaluation.run_experiments
 RUN_PIPELINE_SCRIPT := src.evaluation.run_pipeline_experiment
 RUN_GRID_SCRIPT := src.evaluation.run_pipeline_grid
 PLOT_GRID_SCRIPT := src.evaluation.plot_grid_results
+QREL_EVAL_SCRIPT := src.evaluation.qrel_eval
 
 # Default dataset sizes
 SIZE ?= full
@@ -157,6 +158,14 @@ grid:
 plots:
 	$(PYTHON) -m $(PLOT_GRID_SCRIPT) \
 		--results-dir $(RESULTS_DIR)
+
+
+qrel-eval:
+	$(PYTHON) -m $(QREL_EVAL_SCRIPT) \
+		--corpus $(if $(CORPUS),$(CORPUS),$(DATA_DIR)/jobs_interamt_$(DATASET)/corpus.jsonl) \
+		--queries $(if $(QUERIES),$(QUERIES),$(DATA_DIR)/jobs_interamt_$(DATASET)/queries.jsonl) \
+		--qrels $(if $(QRELS),$(QRELS),$(DATA_DIR)/jobs_interamt_$(DATASET)/qrels/test.tsv) \
+		$(if $(N_SAMPLES),--n-samples $(N_SAMPLES))
 
 # =====================================================
 # QRELS SPLIT (manuell, z.B. um mit anderem TEST_FRAC/SEED neu zu splitten,
