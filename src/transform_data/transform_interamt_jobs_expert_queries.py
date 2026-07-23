@@ -189,7 +189,11 @@ SHORT_TECH_TERMS = {
     "golang", "rust", "scala", "hana", "ssis", "ssas",
 }
 
-# Domain-spezifische Keywords für bessere Job-Kategorisierung
+# Domain-spezifische Keywords für bessere Job-Kategorisierung.
+# BUGFIX (3): der frühere "ausbildung"-Bucket ({"ausbildung", "auszubild",
+# "duales studium", "studium", "praktikum", "student"}) wurde HIER entfernt.
+# Er wurde bisher wie eine Fachdomäne behandelt, ist aber eine
+# Beschäftigungsform -- siehe EMPLOYMENT_FORM_KEYWORDS weiter unten.
 DOMAIN_KEYWORDS = {
     "frontend": {"frontend", "ui", "ux", "javascript", "react", "angular", "vue", "typescript", "webentwick"},
     "backend": {"backend", "api", "database", "microservice", "node", "python", "fullstack"},
@@ -199,7 +203,44 @@ DOMAIN_KEYWORDS = {
     "admin": {"sachbearbeiter", "verwaltung", "administration", "behörde"},
     "project": {"projekt", "projektmanagement", "koordination", "organisator", "organisierend", "prozess", "prozessorient", "softskills"},
     "handwerk": {"handwerk", "handwerker", "meister", "mechatroniker", "koch", "gärtner", "bauer"},
-    "ausbildung": {"ausbildung", "auszubild", "duales studium", "studium", "praktikum", "student"},
+}
+
+# BUGFIX (3): Beschäftigungsform (Ausbildung/Praktikum/Duales Studium/Student)
+# ist keine Fachrichtung, sondern eine Anstellungsart. Wird getrennt von den
+# fachlichen DOMAIN_KEYWORDS behandelt (siehe detect_employment_form() und
+# die entsprechende Prüfung in relevance()), damit z.B. eine Query, die
+# beiläufig "Studium" erwähnt, nicht mit JEDEM dualen Studiengang unabhängig
+# von der Fachrichtung "Domäne teilt".
+EMPLOYMENT_FORM_KEYWORDS = {
+    "ausbildung", "auszubild", "duales studium", "praktikum", "student", "werkstudent",
+}
+
+# Mapping von Employment-Form-Begriffen aus der Query auf die strukturierten
+# dienstverhaeltnis-Labels im Corpus (siehe DIENSTVERHAELTNIS_TYPE_LABELS).
+EMPLOYMENT_FORM_TO_LABELS = {
+    "ausbildung":     {"ausbildung", "beamtenanwärter"},
+    "auszubild":      {"ausbildung", "beamtenanwärter"},
+    "duales studium": {"duales studium"},
+    "praktikum":      {"praktikum"},
+    "student":        {"duales studium", "praktikum"},
+    "werkstudent":    {"praktikum", "duales studium"},
+}
+
+# BUGFIX (3, Fortsetzung): "Studium"/"Ausbildung"/"Praktikum" wurden zwar aus
+# den fachlichen DOMAIN_KEYWORDS entfernt, blieben aber als ganz normale
+# Content-Keywords bestehen -- und stehen praktisch in JEDEM Duale-Studium-
+# bzw. Ausbildungs-Jobtitel (Gewicht 2.5 als Titel-Keyword), unabhängig von
+# der Fachrichtung. Eine Query, die "Studium Informatik" sagt, matchte so
+# über das reine Wort "Studium" jeden beliebigen dualen Studiengang (z.B.
+# "Duales Studium Bachelor of Laws"), obwohl "Informatik" gar nicht
+# überlappte. Diese Begriffe werden daher zusätzlich aus der generischen
+# Keyword-Übereinstimmung ausgeschlossen -- die eigentliche Beschäftigungs-
+# form wird stattdessen strukturiert über EMPLOYMENT_FORM_KEYWORDS /
+# dienstverhaeltnis geprüft (siehe relevance()).
+EMPLOYMENT_FORM_STOPWORDS = {
+    "ausbildung", "ausbildungen", "auszubild", "auszubildende", "auszubildender",
+    "studium", "studiums", "praktikum", "praktika", "praktikant", "praktikantin",
+    "student", "studentin", "studenten", "werkstudent", "werkstudentin",
 }
 
 # Gefährliche Keywords für False-Matches (zu allgemein)
@@ -261,6 +302,13 @@ STOPWORDS = {
     "nächstmöglichen","nächstmögliche","nächstmöglichem",
     "entsprechende","entsprechenden","entsprechender",
     "vergütung","entgeltgruppe","tarifvertrag","tariflich",
+    # Sehr generische Struktur-/Floskelwörter in Jobtiteln, die unabhängig
+    # von der Fachrichtung auftreten (z.B. "Schwerpunkt X" bei praktisch
+    # jedem Ausschreibungstyp, "Position" bei internationalen/akademischen
+    # Stellen) und sonst als generischer Keyword-Overlap fehlinterpretiert
+    # werden (BUGFIX 3, Fortsetzung).
+    "schwerpunkt","schwerpunkte","schwerpunktes","schwerpunktmäßig",
+    "position","positionen",
     "mitarbeiterin","mitarbeiter","mitarbeitenden",
     "beschäftigte","beschäftigten","beschäftigung",
     "kennziffer","referenznummer","verfahrensnummer",
@@ -308,6 +356,8 @@ def extract_keywords(text, n=5):
     tokens = re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", text)
     tokens = [t for t in tokens
               if t.lower() not in STOPWORDS
+              and t.lower() not in EMPLOYMENT_FORM_STOPWORDS
+              and t.lower() not in LOCATION_TERMS
               and not t.isupper()          # Abkürzungen raus
               and not t[0].isdigit()]      # Zahlen raus
 
@@ -435,6 +485,226 @@ def extract_best_snippet(raw_html, max_chars=180):
     return sent
 
 # =====================================================
+# NEGATION & GEO-CONSTRAINTS (BUGFIX 1 + 2)
+# =====================================================
+#
+# BUGFIX (1): Negierte Nominalphrasen ("keine Gemeinde", "nicht in der Nähe
+# von X") wurden vorher wie normaler Text behandelt -- die enthaltenen Wörter
+# zählten als positiver Keyword-/Standort-Match. Eine Query wie "keine
+# Gemeinde oder Stadt in der Nähe von Schwerin" matchte dadurch bevorzugt
+# genau die Jobs, die sie ausschließen sollte.
+#
+# BUGFIX (2): Standort-Handling war bisher nur String-Gleichheit auf
+# ort/bundesland plus additivem Bonus -- nie eine harte Bedingung, und hat
+# die bereits vorhandenen echten Koordinaten aus einsatzorte[] ignoriert.
+# Radius-Angaben ("Umkreis 5km", "in der Nähe von X") wurden dadurch gar
+# nicht durchgesetzt.
+
+NEGATION_CUE_RE = re.compile(
+    r"\b(?:keine|kein|keinen|keinem|keiner|keines|ohne|nicht)\b",
+    flags=re.IGNORECASE
+)
+NEGATION_WINDOW_CHARS = 60
+
+def extract_negation_spans(text):
+    """
+    Gibt die Textabschnitte zurück, die auf ein Negationswort
+    (keine/kein/ohne/nicht) folgen -- typischerweise die negierte
+    Nominalphrase. Wird an Satzzeichen oder einem nachfolgenden "und"/"oder"
+    abgeschnitten, das nicht selbst Teil einer weiteren Negation ist.
+    Heuristik: erkennt keine komplexen Satzstrukturen, deckt aber die in der
+    Praxis beobachteten Fälle ("keine X", "keine X oder Y in der Nähe von Z")
+    zuverlässig ab.
+    """
+    spans = []
+    for m in NEGATION_CUE_RE.finditer(text):
+        window = text[m.end(): m.end() + NEGATION_WINDOW_CHARS]
+        # Nur an echten Satzzeichen oder "und" abschneiden. "oder" bleibt
+        # bewusst NICHT als Abbruchkriterium stehen: Formulierungen wie
+        # "keine Gemeinde ODER Stadt in der Nähe von X" reihen Alternativen
+        # innerhalb derselben negierten Nominalphrase auf -- ein Cut an
+        # "oder" hätte "Stadt in der Nähe von X" (und damit den Ortsnamen)
+        # fälschlich aus dem negierten Bereich herausgeschnitten.
+        cut = re.search(
+            r"[.;:!?]|\bund\b(?!\s+(?:keine|kein|keinen|keinem|keiner|keines|ohne|nicht)\b)",
+            window, flags=re.IGNORECASE
+        )
+        if cut:
+            window = window[:cut.start()]
+        if window.strip():
+            spans.append(window)
+    return spans
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+GEO_RADIUS_RE = re.compile(
+    r"\bumkreis\s+(?:von\s+)?(\d+)\s*km\b(?:\s+(?:von|um)\s+([A-Za-zÄÖÜäöüß\-\s]{3,30}?))?(?=[.,;]|\s+(?:und|oder)\b|$)",
+    flags=re.IGNORECASE
+)
+# Umgekehrte Wortreihenfolge: "Schwerin Umkreis 5km" statt "Umkreis 5km von
+# Schwerin". Ortsname steht hier VOR der Radius-Angabe.
+GEO_RADIUS_REVERSED_RE = re.compile(
+    r"\b([A-Za-zÄÖÜäöüß\-]{3,30})\s+umkreis\s+(\d+)\s*km\b",
+    flags=re.IGNORECASE
+)
+GEO_NEAR_RE = re.compile(
+    r"\bin\s+der\s+nähe\s+von\s+([A-Za-zÄÖÜäöüß\-\s]{3,30}?)(?=[.,;]|\s+(?:und|oder)\b|$)",
+    flags=re.IGNORECASE
+)
+# "in und um (10 km) Dresden" / "in und um Dresden" -- alternative deutsche
+# Formulierung fuer "im Umkreis von X", die das Wort "Umkreis" gar nicht
+# enthaelt. Die Radius-Angabe in Klammern ist optional; ohne sie greift der
+# DEFAULT_NEAR_RADIUS_KM-Wert wie bei GEO_NEAR_RE.
+GEO_UM_RE = re.compile(
+    r"\bin\s+und\s+um\s*(?:\((\d+)\s*km\)\s*)?([A-Za-zÄÖÜäöüß\-]{3,30})",
+    flags=re.IGNORECASE
+)
+DEFAULT_NEAR_RADIUS_KM = 30.0
+
+# Tolerante Radius-Zahl-Erkennung: deckt Tippfehler wie "Umskreis" und
+# "vonn 50 km" ab, indem zwischen "um(s)kreis" und der Zahl beliebiger Text
+# (kurzer Gap) zugelassen wird, statt exakt "von "/"um " zu verlangen.
+GEO_RADIUS_NUM_TOLERANT_RE = re.compile(
+    r"\bum(?:s)?kreis\b.{0,15}?(\d+)\s*km\b",
+    flags=re.IGNORECASE
+)
+# "wohne in X" / "wohnhaft in X" / "Wohnort X" -- häufige Formulierung für
+# die Ankerstadt, wenn die Radius-Angabe selbst keinen Ort direkt enthält
+# (z.B. "Ich wohne in Schwerin ... im Umkreis von 50 km").
+RESIDENCE_RE = re.compile(
+    r"\b(?:wohne|wohnhaft|wohnort)\b(?:\s+in)?\s+([A-Za-zÄÖÜäöüß\-]{3,30})",
+    flags=re.IGNORECASE
+)
+
+def extract_geo_constraints(text, ort_coords):
+    """
+    Erkennt explizite Umkreis-Angaben ("Umkreis 5km von X") und "in der Nähe
+    von X"-Formulierungen und löst den Ortsnamen -- falls er im Corpus mit
+    Koordinaten bekannt ist -- zu einer echten Radius-Bedingung auf.
+    negate=True, wenn die Angabe innerhalb einer Negation steht, d.h. der Job
+    GERADE NICHT in diesem Radius liegen soll (BUGFIX 1 + 2 kombiniert).
+    Orte, die im Corpus nicht mit Koordinaten auflösbar sind, führen zu
+    keinem Constraint (fail-open), statt eine geratene Position anzunehmen.
+
+    BUGFIX (2, Fortsetzung): Radius-Angaben stehen in der Praxis oft OHNE
+    direkt angehängten Ortsnamen ("Ich wohne in Schwerin ... im Umkreis von
+    50 km") -- der Anker-Ort kommt dann aus einem separaten "wohne in X"-
+    Satzteil. Zusätzlich werden Tippfehler wie "Umskreis"/"vonn" toleriert.
+    """
+    negated_spans = extract_negation_spans(text)
+
+    def _is_negated(match_text):
+        return any(match_text.lower() in span.lower() for span in negated_spans)
+
+    constraints = []
+    for m in GEO_RADIUS_RE.finditer(text):
+        radius_km = float(m.group(1))
+        ort_name = (m.group(2) or "").strip().lower()
+        coords = ort_coords.get(ort_name)
+        if coords is None:
+            continue
+        constraints.append({
+            "ort": ort_name, "coords": coords, "radius_km": radius_km,
+            "negate": _is_negated(m.group(0)),
+        })
+    for m in GEO_NEAR_RE.finditer(text):
+        ort_name = m.group(1).strip().lower()
+        coords = ort_coords.get(ort_name)
+        if coords is None:
+            continue
+        constraints.append({
+            "ort": ort_name, "coords": coords, "radius_km": DEFAULT_NEAR_RADIUS_KM,
+            "negate": _is_negated(m.group(0)),
+        })
+    for m in GEO_UM_RE.finditer(text):
+        ort_name = m.group(2).strip().lower()
+        coords = ort_coords.get(ort_name)
+        if coords is None:
+            continue
+        radius_km = float(m.group(1)) if m.group(1) else DEFAULT_NEAR_RADIUS_KM
+        constraints.append({
+            "ort": ort_name, "coords": coords, "radius_km": radius_km,
+            "negate": _is_negated(m.group(0)),
+        })
+    for m in GEO_RADIUS_REVERSED_RE.finditer(text):
+        ort_name = m.group(1).strip().lower()
+        radius_km = float(m.group(2))
+        coords = ort_coords.get(ort_name)
+        if coords is None:
+            continue
+        constraints.append({
+            "ort": ort_name, "coords": coords, "radius_km": radius_km,
+            "negate": _is_negated(m.group(0)),
+        })
+
+    # Fallback: eine "nackte" Radius-Angabe ohne direkt angehängten Ort, bei
+    # der die anderen drei Muster nichts gefunden haben. Ankerstadt zuerst
+    # über "wohne/wohnhaft/Wohnort X", sonst über den ersten im Corpus
+    # bekannten Ortsnamen, der irgendwo im Query-Text vorkommt.
+    if not constraints:
+        radius_m = GEO_RADIUS_NUM_TOLERANT_RE.search(text)
+        if radius_m:
+            anchor = None
+            res_m = RESIDENCE_RE.search(text)
+            if res_m and res_m.group(1).strip().lower() in ort_coords:
+                anchor = res_m.group(1).strip().lower()
+            if anchor is None:
+                text_lower = text.lower()
+                for cand in ort_coords:
+                    if re.search(rf"\b{re.escape(cand)}\b", text_lower):
+                        anchor = cand
+                        break
+            coords = ort_coords.get(anchor) if anchor else None
+            if coords is not None:
+                constraints.append({
+                    "ort": anchor, "coords": coords,
+                    "radius_km": float(radius_m.group(1)),
+                    "negate": _is_negated(radius_m.group(0)),
+                })
+
+    return constraints
+
+def job_min_distance_km(p, target_coords):
+    """Kürzeste Distanz zwischen einem der Einsatzorte des Jobs (echte
+    Koordinaten aus einsatzorte[]) und einem Ziel-Koordinatenpaar. None, wenn
+    der Job keine aufgelösten Koordinaten hat."""
+    best = None
+    for eo in (p.get("einsatzorte") or []):
+        lat, lon = eo.get("latitude"), eo.get("longitude")
+        if lat is None or lon is None:
+            continue
+        d = _haversine_km(lat, lon, target_coords[0], target_coords[1])
+        if best is None or d < best:
+            best = d
+    return best
+
+def geo_constraints_violated(p, geo_constraints):
+    """
+    True, wenn der Job eine harte Geo-Bedingung der Query verletzt:
+    - positive Bedingung ("Umkreis Xkm von Y"): Job MUSS innerhalb liegen;
+      Jobs ohne auflösbare Koordinaten werden NICHT ausgeschlossen
+      (fail-open), da sonst zu viele Jobs ohne Koordinaten verloren gingen.
+    - negierte Bedingung ("keine ... in der Nähe von Y"): Job DARF NICHT
+      innerhalb liegen.
+    """
+    for c in geo_constraints:
+        dist = job_min_distance_km(p, c["coords"])
+        if dist is None:
+            continue
+        within = dist <= c["radius_km"]
+        if c["negate"] and within:
+            return True
+        if not c["negate"] and not within:
+            return True
+    return False
+
+# =====================================================
 # FELDER AUSLESEN
 # =====================================================
 
@@ -482,6 +752,41 @@ if SIZE and SIZE != "full":
     records = random.sample(records, min(size_int, len(records)))
 
 print(f"Stellen geladen: {len(records)}")
+
+# =====================================================
+# ORTS-VOKABULAR (muss vor VORVERARBEITUNG stehen, BUGFIX 3-Folgefehler)
+# =====================================================
+# Wird aus den ROHEN Records berechnet (nicht aus `processed`), da
+# extract_keywords() bereits innerhalb der VORVERARBEITUNG-Schleife für
+# desc_kws aufgerufen wird und LOCATION_TERMS zu diesem Zeitpunkt schon
+# existieren muss, um Ortsnamen von der generischen Keyword-Extraktion
+# auszuschließen (siehe Kommentar bei LOCATION_TERMS unten).
+ALL_ORTE = set()
+ALL_BUNDESLAENDER = set()
+for _rec in records:
+    _ort, _bl = get_ort(_rec)
+    if _ort:
+        ALL_ORTE.add(_ort.lower())
+    if _bl:
+        ALL_BUNDESLAENDER.add(_bl.lower())
+
+# Einzelne Wort-Tokens aus Orts-/Bundesland-Namen (z.B. "neuenahr" aus
+# "Bad Neuenahr-Ahrweiler"), damit auch Teilbegriffe erkannt werden.
+#
+# BUGFIX (3, Fortsetzung): Ortsnamen wie "Plauen" sind im Corpus oft selten
+# (hoher IDF-Boost) und wurden bisher wie ganz normale Titel-/Fachrichtungs-
+# Keywords behandelt. Dadurch reichte eine reine Orts-Übereinstimmung
+# ("Plauen" in Query UND Jobtitel) allein aus, um die Score-Schwelle zu
+# knacken -- unabhängig vom fachlichen Inhalt (z.B. Chemie-/Abfalljobs bei
+# einer Informatik-Query). LOCATION_TERMS wird deshalb jetzt zusätzlich aus
+# extract_keywords() und job_keyword_weights() ausgeschlossen; Standort-
+# Relevanz läuft ausschließlich über die dedizierten ort/bundesland-Felder
+# und die Geo-Constraints (siehe relevance()).
+LOCATION_TERMS = set()
+for _loc in ALL_ORTE | ALL_BUNDESLAENDER:
+    LOCATION_TERMS.add(_loc)
+    for _w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", _loc):
+        LOCATION_TERMS.add(_w.lower())
 
 # =====================================================
 # VORVERARBEITUNG
@@ -603,6 +908,23 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
 print(f"Corpus-Größe: {len(processed)}")
 
 # =====================================================
+# ORT-KOORDINATEN (BUGFIX 2)
+# =====================================================
+# Ortsname -> (lat, lon) Lookup aus den bereits im Corpus vorhandenen, echten
+# Koordinaten (einsatzorte[]), damit Radius-Angaben in Queries ("Umkreis 5km
+# von Schwerin") geometrisch geprüft werden können, statt nur String-
+# Gleichheit auf den Ortsnamen zu machen. Orte, die im Corpus nicht
+# vorkommen, bleiben unauflösbar -> zugehörige Geo-Constraints werden dann
+# beim Query-Parsing übersprungen (siehe extract_geo_constraints).
+ORT_COORDS = {}
+for p in processed:
+    for eo in (p.get("einsatzorte") or []):
+        ort_key = (eo.get("ort") or "").strip().lower()
+        lat, lon = eo.get("latitude"), eo.get("longitude")
+        if ort_key and lat is not None and lon is not None and ort_key not in ORT_COORDS:
+            ORT_COORDS[ort_key] = (lat, lon)
+
+# =====================================================
 # QUERIES LADEN (vorgefertigte Datei)
 # =====================================================
 
@@ -630,17 +952,8 @@ print(f"Queries geladen: {len(queries)}")
 # =====================================================
 # QUERY-INDEX (Keywords + Orts-Erkennung pro Query)
 # =====================================================
-
-ALL_ORTE = {p["ort"].lower() for p in processed if p["ort"]}
-ALL_BUNDESLAENDER = {p["bundesland"].lower() for p in processed if p["bundesland"]}
-
-# Einzelne Wort-Tokens aus Orts-/Bundesland-Namen (z.B. "neuenahr" aus
-# "Bad Neuenahr-Ahrweiler"), damit auch Teilbegriffe erkannt werden.
-LOCATION_TERMS = set()
-for _loc in ALL_ORTE | ALL_BUNDESLAENDER:
-    LOCATION_TERMS.add(_loc)
-    for _w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", _loc):
-        LOCATION_TERMS.add(_w.lower())
+# ALL_ORTE / ALL_BUNDESLAENDER / LOCATION_TERMS wurden bereits vor
+# VORVERARBEITUNG berechnet (siehe oben) und stehen hier zur Verfügung.
 
 def _normalize_query_text(text):
     """
@@ -691,9 +1004,17 @@ def _normalize_query_text(text):
 
 def extract_query_keywords(text, n=25):
     """
-    Extrahiert Keywords aus Query mit zusätzlicher Query-spezifischen Bereinigung.
+    Extrahiert Keywords aus Query mit zusätzlicher Query-spezifischen
+    Bereinigung.
+    BUGFIX (1): negierte Nominalphrasen (keine/kein/ohne/nicht + Text) werden
+    VOR der Keyword-Extraktion aus dem normalisierten Text entfernt, damit
+    negierte Begriffe (z.B. "Gemeinde" in "keine Gemeinde") nicht mehr als
+    positiver Keyword-Overlap zählen.
     """
     normalized = _normalize_query_text(text)
+    for span in extract_negation_spans(normalized):
+        normalized = normalized.replace(span, " ")
+
     keywords = extract_keywords(normalized, n=n)
     
     # Entfernt Query-spezifisches Boilerplate aus den Keywords
@@ -702,12 +1023,31 @@ def extract_query_keywords(text, n=25):
     return filtered if filtered else keywords
 
 def extract_query_locations(text):
+    """
+    BUGFIX (1): gibt jetzt vier Sets zurück -- positive und negierte Orte/
+    Bundesländer getrennt. Ein Ort, der innerhalb einer Negation genannt
+    wird ("keine ... in der Nähe von Schwerin"), landet in negated_orte statt
+    orte, damit er später keinen Standort-Bonus mehr auslöst.
+    """
+    negated_spans = extract_negation_spans(text)
+
+    def _in_negated_span(term):
+        return any(term in span.lower() for span in negated_spans)
+
     text_lower = text.lower()
-    found_orte = {o for o in ALL_ORTE if o and re.search(rf"\b{re.escape(o)}\b", text_lower)}
-    found_bl   = {b for b in ALL_BUNDESLAENDER if b and re.search(rf"\b{re.escape(b)}\b", text_lower)}
+    orte, negated_orte = set(), set()
+    for o in ALL_ORTE:
+        if o and re.search(rf"\b{re.escape(o)}\b", text_lower):
+            (negated_orte if _in_negated_span(o) else orte).add(o)
+
+    bls, negated_bls = set(), set()
+    for b in ALL_BUNDESLAENDER:
+        if b and re.search(rf"\b{re.escape(b)}\b", text_lower):
+            (negated_bls if _in_negated_span(b) else bls).add(b)
     if re.search(r"\bmv\b", text_lower):
-        found_bl.add("mecklenburg-vorpommern")
-    return found_orte, found_bl
+        bls.add("mecklenburg-vorpommern")
+
+    return orte, bls, negated_orte, negated_bls
 
 
 def detect_domains(text):
@@ -725,15 +1065,38 @@ def detect_domains(text):
                 break
     return domains
 
+def detect_employment_form(text):
+    """
+    BUGFIX (3): erkennt Beschäftigungsform-Begriffe (Ausbildung/Praktikum/
+    Duales Studium/Student) GETRENNT von der fachlichen Domäne. Wird gegen
+    das strukturierte Feld "dienstverhaeltnis" der Jobs geprüft statt gegen
+    generische Domain-Keywords.
+    """
+    text_lower = text.lower()
+    forms = set()
+    for term in EMPLOYMENT_FORM_KEYWORDS:
+        if re.search(rf"\b{re.escape(term)}\b", text_lower):
+            forms.add(term)
+    return forms
+
 query_index = {}
 for qid, text in queries.items():
     kws = extract_query_keywords(text)
-    orte, bls = extract_query_locations(text)
+    orte, bls, neg_orte, neg_bls = extract_query_locations(text)
+    normalized = _normalize_query_text(text)
     query_index[qid] = {
         "keywords": set(k.lower() for k in kws),
         "orte": orte,
         "bundeslaender": bls,
-        "domains": detect_domains(_normalize_query_text(text)),
+        "negated_orte": neg_orte,
+        "negated_bundeslaender": neg_bls,
+        "domains": detect_domains(normalized),
+        "employment_form": detect_employment_form(normalized),
+        # BUGFIX (2): Geo-Constraints werden auf dem ROHEN Query-Text
+        # extrahiert, da _normalize_query_text "Umkreis X km"-Angaben
+        # entfernt (das ist für die Keyword-Extraktion gewollt, würde hier
+        # aber die Radius-Info zerstören).
+        "geo_constraints": extract_geo_constraints(text, ORT_COORDS),
     }
 
 # =====================================================
@@ -745,7 +1108,7 @@ def job_keyword_weights(p):
 
     def add(term, weight):
         term = term.strip().lower()
-        if not term or term in STOPWORDS or term in QUERY_BOILERPLATE:
+        if not term or term in STOPWORDS or term in QUERY_BOILERPLATE or term in EMPLOYMENT_FORM_STOPWORDS or term in LOCATION_TERMS:
             return
         weights[term] = weights.get(term, 0.0) + weight
 
@@ -850,6 +1213,11 @@ def relevance(qinfo, p):
     - False-Match Keywords (zu allgemein) werden bestraft
     - Nur hochwertige Matches bekommen Score 2/3
     - Standort-Bonus nur bei textlicher Relevanz >= 1
+    - BUGFIX (1): negierte Standorte werten ab statt zu bonusieren
+    - BUGFIX (2): explizite Radius-Angaben werden als harte Geo-Constraint
+      gegen echte Koordinaten geprüft
+    - BUGFIX (3): Beschäftigungsform (Ausbildung/Praktikum/...) wird gegen
+      das strukturierte Feld geprüft statt als Fachdomäne behandelt
     """
     shared = qinfo["keywords"] & p["job_kw_set"]
     keyword_overlap = len(shared)
@@ -872,11 +1240,32 @@ def relevance(qinfo, p):
         weighted_overlap *= 0.75
     if keyword_overlap <= 1 and false_match_count > 0:
         weighted_overlap *= 0.65  # nochmal stärker abwerten, wenn nur generische Keywords matchen
-    
+
+    # BUGFIX (3): Beschäftigungsform ist keine Fachdomäne. Wenn die Query eine
+    # Beschäftigungsform nennt, der Job aber strukturell eine andere hat, ist
+    # das ein Signal gegen Relevanz -- unabhängig vom fachlichen Overlap.
+    query_ef = qinfo.get("employment_form", set())
+    if query_ef:
+        job_ef_labels = {lbl.lower() for lbl in (p.get("dienstverhaeltnis") or [])}
+        wanted_labels = set()
+        for term in query_ef:
+            wanted_labels |= EMPLOYMENT_FORM_TO_LABELS.get(term, set())
+        if job_ef_labels and wanted_labels and not (job_ef_labels & wanted_labels):
+            weighted_overlap *= 0.5
+
     # Standort-Match
     loc_match = bool(qinfo["orte"] & {p["ort"].lower()}) if p["ort"] else False
     bl_match  = bool(qinfo["bundeslaender"] & {p["bundesland"].lower()}) if p["bundesland"] else False
     location_bonus = 1 if (loc_match or bl_match) else 0
+
+    # BUGFIX (1): negierte Standorte dürfen keinen Bonus geben, sondern
+    # werten stattdessen ab, wenn der Job trotzdem an diesem (negierten) Ort
+    # liegt.
+    neg_loc_match = bool(qinfo.get("negated_orte") & {p["ort"].lower()}) if p["ort"] else False
+    neg_bl_match  = bool(qinfo.get("negated_bundeslaender") & {p["bundesland"].lower()}) if p["bundesland"] else False
+    if neg_loc_match or neg_bl_match:
+        location_bonus = 0
+        weighted_overlap *= 0.5
 
     # Scoring mit erhöhten Schwellwerten für bessere Präzision
     if weighted_overlap >= WEIGHTED_OVERLAP_SCORE_2:
@@ -894,6 +1283,13 @@ def relevance(qinfo, p):
     # Standort-Bonus nur bei hoher textlicher Relevanz (score >= 1)
     if score >= 1 and location_bonus > 0:
         score = min(score + location_bonus, 3)
+
+    # BUGFIX (2): harte Geo-Constraints (Umkreis-Angaben / "in der Nähe von
+    # X", inkl. negierter Form) durchsetzen, sofern für Query und Job
+    # auflösbare Koordinaten vorliegen.
+    geo_constraints = qinfo.get("geo_constraints") or []
+    if geo_constraints and geo_constraints_violated(p, geo_constraints):
+        score = 0
 
     return score, keyword_overlap
 
@@ -916,8 +1312,15 @@ for qid, qinfo in query_index.items():
     # q038 sinnvoll, bei denen die eigentliche Relevanz eher aus den Softskills
     # und der Arbeitsweise als aus exakten Keyword-Übereinstimmungen kommt.
     if not scored and qinfo.get("domains"):
+        geo_constraints = qinfo.get("geo_constraints") or []
         fallback = []
         for p in processed:
+            # BUGFIX (2): harte Geo-Constraints auch im Fallback-Pfad
+            # durchsetzen, sonst würde eine negierte/geo-eingeschränkte
+            # Query über den Fallback trotzdem ausgeschlossene Jobs matchen.
+            if geo_constraints and geo_constraints_violated(p, geo_constraints):
+                continue
+
             shared_domains = qinfo["domains"] & p.get("domains", set())
             if not shared_domains:
                 continue
