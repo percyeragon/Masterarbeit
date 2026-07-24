@@ -194,23 +194,43 @@ SHORT_TECH_TERMS = {
 # "duales studium", "studium", "praktikum", "student"}) wurde HIER entfernt.
 # Er wurde bisher wie eine Fachdomäne behandelt, ist aber eine
 # Beschäftigungsform -- siehe EMPLOYMENT_FORM_KEYWORDS weiter unten.
+#
+# BUGFIX (4): Zwei Lücken behoben, die zu unbeabsichtigt leeren
+# query_domains führten und dadurch (zusammen mit BUGFIX (4b) unten) ganze
+# Queries ohne jeden Qrels-Treffer verursachten:
+#   a) "backend" hatte keinen generischen Entwickler-Marker -- eine Query
+#      wie "Entwickler-Stellen" (ohne konkretes Framework wie React/Python)
+#      matchte dadurch KEINE Domäne, obwohl "Entwickler" ein klares
+#      IT-Signal ist.
+#   b) drei im Corpus sehr häufige Kernbereiche des öffentlichen Dienstes
+#      (Gesundheit/Rettungsdienst, Justiz/Sicherheit, Pädagogik/Erziehung)
+#      hatten überhaupt keine Domäne -- Jobs UND Queries aus diesen
+#      Bereichen wurden dadurch nie einander zugeordnet.
 DOMAIN_KEYWORDS = {
     "frontend": {"frontend", "ui", "ux", "javascript", "react", "angular", "vue", "typescript", "webentwick"},
-    "backend": {"backend", "api", "database", "microservice", "node", "python", "fullstack"},
+    "backend": {"backend", "api", "database", "microservice", "node", "python", "fullstack",
+                "entwickler", "programmierer", "softwareentwickler"},
     "devops": {"devops", "kubernetes", "docker", "ci", "cd", "jenkins", "infrastructure", "cloud"},
     "it_admin": {"systemadministr", "it-admin", "it dienst", "it-dienst", "netzwerk", "sicherheit", "firewall"},
     "design": {"designer", "design", "grafik", "kommunikations", "art director", "visuell", "branding"},
     "admin": {"sachbearbeiter", "verwaltung", "administration", "behörde"},
     "project": {"projekt", "projektmanagement", "koordination", "organisator", "organisierend", "prozess", "prozessorient", "softskills"},
     "handwerk": {"handwerk", "handwerker", "meister", "mechatroniker", "koch", "gärtner", "bauer"},
+    # BUGFIX (4b): neue Domänen für bisher unabgedeckte Kernbereiche
+    "gesundheit_pflege": {"pflege", "sanitäter", "rettungsdienst", "krankenpfleger",
+                          "notfallsanitäter", "gesundheits", "medizinisch"},
+    "justiz_sicherheit": {"justizvollzug", "vollzugsdienst", "gefangene", "polizeidienst",
+                          "justizvollzugsdienst"},
+    "paedagogik": {"erzieher", "kindheitspädagog", "kita", "kindertagesstätte",
+                   "sozialpädagog", "heilerziehung", "erziehung"},
 }
 
-# BUGFIX (3): Beschäftigungsform (Ausbildung/Praktikum/Duales Studium/Student)
-# ist keine Fachrichtung, sondern eine Anstellungsart. Wird getrennt von den
-# fachlichen DOMAIN_KEYWORDS behandelt (siehe detect_employment_form() und
-# die entsprechende Prüfung in relevance()), damit z.B. eine Query, die
-# beiläufig "Studium" erwähnt, nicht mit JEDEM dualen Studiengang unabhängig
-# von der Fachrichtung "Domäne teilt".
+# BUGFIX (3, Fortsetzung): Beschäftigungsform (Ausbildung/Praktikum/Duales
+# Studium/Student) ist keine Fachrichtung, sondern eine Anstellungsart. Wird
+# getrennt von den fachlichen DOMAIN_KEYWORDS behandelt (siehe
+# detect_employment_form() und die entsprechende Prüfung in relevance()),
+# damit z.B. eine Query, die beiläufig "Studium" erwähnt, nicht mit JEDEM
+# dualen Studiengang unabhängig von der Fachrichtung "Domäne teilt".
 EMPLOYMENT_FORM_KEYWORDS = {
     "ausbildung", "auszubild", "duales studium", "praktikum", "student", "werkstudent",
 }
@@ -1050,17 +1070,60 @@ def extract_query_locations(text):
     return orte, bls, negated_orte, negated_bls
 
 
+# BUGFIX (4d): Marker, die als Kompositum-SUFFIX zu viele fachfremde
+# Treffer produzieren, weil sie in gängigen deutschen Komposita mit
+# VÖLLIG ANDERER Bedeutung vorkommen. "meister" ist das Paradebeispiel:
+# als Suffix matcht es korrekt in "Handwerksmeister", aber auch in
+# "Brandmeister" (Feuerwehr-Dienstgrad), "Bürgermeister" (Verwaltung),
+# "Kapellmeister" (Musik) -- keines davon hat etwas mit der `handwerk`-
+# Domäne zu tun. Für diese Marker wird deshalb weiterhin eine Wortgrenze
+# an BEIDEN Enden verlangt (nur das exakte, eigenständige Wort "meister"
+# matcht, keine Komposita in beide Richtungen). Bei Bedarf um weitere
+# Marker ergänzen, die im Corpus ähnliche Fehltreffer zeigen.
+AMBIGUOUS_SUFFIX_MARKERS = {"meister"}
+
 def detect_domains(text):
     """
     Ermittelt grobe fachliche Domänen aus Query-/Job-Texten.
     Diese Signale helfen gegen generische Fehlmatches wie Designer-Queries
     auf Brandmeister-Jobs oder IT-Queries auf nicht-technische Ausbildung.
+
+    BUGFIX (4a): vorher wurde jeder Marker mit `\\b{marker}\\b` geprüft --
+    also mit einer harten Wortgrenze an BEIDEN Enden. Das hat verhindert,
+    dass Komposita ("Landschafts-BAUER", Marker am WORTENDE) und flektierte
+    Formen ("HANDWERK-liche", Marker am WORTANFANG) erkannt wurden, weil der
+    Marker dort nicht als eigenständiges Wort, sondern nur als Wortteil
+    vorkommt.
+
+    BUGFIX (4a, Fortsetzung): eine erste Lockerung auf `\\b{marker}` (Grenze
+    NUR am Anfang) deckte den Präfix-Fall ab ("handwerk-liche"), aber nicht
+    den Suffix-Fall: bei "Landschaftsbauer" steht der Marker "bauer" am
+    WORTENDE, davor ("landschafts") gibt es aber keine Wortgrenze (beides
+    Wortzeichen) -- der Regex griff also weiterhin nicht.
+
+    Der jetzige Fix verlangt eine Wortgrenze an MINDESTENS EINEM der beiden
+    Enden (Anfang ODER Ende), statt an einem fest vorgegebenen:
+    `\\b{marker}|{marker}\\b`. Das deckt beide Kompositum-Richtungen ab:
+      - Präfix-Fall ("handwerk-liche"): Grenze vor "handwerk" vorhanden
+      - Suffix-Fall ("landschafts-bauer"): Grenze nach "bauer" vorhanden
+        (Wortende)
+    Gleichzeitig verhindert es weiterhin Treffer MITTEN in einem Wort ohne
+    jede Grenze (z.B. "ui" in "Bauingenieur" hat weder davor noch danach
+    eine Wortgrenze -- beide Nachbarn sind Buchstaben -- und matcht daher
+    korrekt nicht).
     """
     text_lower = text.lower()
     domains = set()
     for domain, markers in DOMAIN_KEYWORDS.items():
         for marker in markers:
-            if re.search(rf"\b{re.escape(marker)}\b", text_lower):
+            escaped = re.escape(marker)
+            if marker in AMBIGUOUS_SUFFIX_MARKERS:
+                # BUGFIX (4d): mehrdeutige Marker -- nur exaktes Wort, keine
+                # Komposita in irgendeine Richtung.
+                pattern = rf"\b{escaped}\b"
+            else:
+                pattern = rf"\b{escaped}|{escaped}\b"
+            if re.search(pattern, text_lower):
                 domains.add(domain)
                 break
     return domains
@@ -1311,7 +1374,20 @@ for qid, qinfo in query_index.items():
     # Domänen-Fallback. Das ist vor allem für sehr profilartige Anfragen wie
     # q038 sinnvoll, bei denen die eigentliche Relevanz eher aus den Softskills
     # und der Arbeitsweise als aus exakten Keyword-Übereinstimmungen kommt.
-    if not scored and qinfo.get("domains"):
+    #
+    # BUGFIX (4c): vorher griff dieser Fallback NUR, wenn `qinfo["domains"]`
+    # nicht leer war (`if not scored and qinfo.get("domains")`). Für Queries,
+    # bei denen `detect_domains()` trotz BUGFIX (4a)/(4b) weiterhin keine
+    # Domäne erkennt (z.B. neue/unerwartete Berufsfelder), griff dadurch
+    # auch die Rettungsleine nicht -- die Query blieb komplett ohne
+    # `rel>0`-Eintrag. Als zusätzliches Sicherheitsnetz greift der Fallback
+    # jetzt auch dann, wenn zwar keine Domäne, aber mindestens ein
+    # Query-Keyword erkannt wurde: dann wird rein über Keyword-Overlap
+    # (ohne Domänen-Bonus) gerankt. Das verhindert nicht jede Lücke in
+    # DOMAIN_KEYWORDS, stellt aber sicher, dass eine Query nur dann ganz
+    # ohne Qrels bleibt, wenn wirklich gar kein inhaltliches Signal
+    # extrahiert werden konnte.
+    if not scored and (qinfo.get("domains") or qinfo.get("keywords")):
         geo_constraints = qinfo.get("geo_constraints") or []
         fallback = []
         for p in processed:
@@ -1322,11 +1398,19 @@ for qid, qinfo in query_index.items():
                 continue
 
             shared_domains = qinfo["domains"] & p.get("domains", set())
-            if not shared_domains:
-                continue
-
             shared_keywords = qinfo["keywords"] & p["job_kw_set"]
             keyword_overlap = len(shared_keywords)
+
+            # Ohne Domänen-Match brauchen wir einen Mindest-Keyword-Overlap,
+            # damit der Fallback nicht durch reines Rauschen (z.B. 1
+            # generisches Wort) triggert.
+            if not shared_domains and keyword_overlap < 2:
+                continue
+            if not shared_domains and not qinfo.get("domains"):
+                # Keine Domäne überhaupt erkannt (BUGFIX 4c-Fall) -- hier
+                # etwas strenger sein, da uns das Domänen-Signal komplett fehlt.
+                if keyword_overlap < 2:
+                    continue
 
             score = 1
             if keyword_overlap >= 2:
