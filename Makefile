@@ -20,7 +20,7 @@ QREL_EVAL_SCRIPT := src.evaluation.qrel_eval
 SIZE ?= full
 
 # Qrels-Split defaults (Train/Test für XGB-Training)
-TEST_FRAC ?= 0.2
+TEST_FRAC ?= 0.3
 SEED ?= 69
 
 # Component-test defaults
