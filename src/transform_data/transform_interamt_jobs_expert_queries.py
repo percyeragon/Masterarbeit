@@ -4,6 +4,7 @@ import random
 import re
 import argparse
 import sys
+import statistics
 from pathlib import Path
 
 # =====================================================
@@ -15,6 +16,22 @@ parser.add_argument("--input",  required=True, help="Pfad zur Interamt-Jobs JSON
 parser.add_argument("--queries", required=True, help="Pfad zur vorgefertigten queries.jsonl (Format: {\"_id\":..., \"text\":...})")
 parser.add_argument("--output", required=True)
 parser.add_argument("--size",   default=None)
+parser.add_argument(
+    "--top-k", type=int, default=100,
+    help="Maximale Anzahl relevanter Jobs pro Query in den Qrels. Muss >= dem "
+         "größten Cutoff der Evaluation sein, sonst deckelt die Qrels-Tiefe "
+         "den Recall (Default: 100 für Recall@100)."
+)
+parser.add_argument(
+    "--negatives", type=int, default=50,
+    help="Anzahl explizit gesampelter Negativ-Beispiele (Score 0) pro Query."
+)
+parser.add_argument(
+    "--min-score", type=int, default=2, choices=[1, 2, 3],
+    help="Mindest-Score, ab dem ein Job in die Qrels aufgenommen wird. 2 = nur "
+         "klare Treffer (Default). 1 = zusätzlich schwache Treffer als unterste "
+         "Relevanzstufe (größeres |R|, feinere Graduierung für nDCG)."
+)
 args = parser.parse_args()
 
 INPUT_PATH   = Path(args.input)
@@ -31,14 +48,43 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 random.seed(42)
 
-# Wie viele relevante Jobs pro Query maximal in die Qrels geschrieben werden
-TOP_K_PER_QUERY = 15
+# =====================================================
+# QRELS-TIEFE (Recall@k)
+# =====================================================
+#
+# TOP_K_PER_QUERY deckelt, wie viele relevante Jobs pro Query überhaupt in die
+# Qrels geschrieben werden. Dieser Wert ist damit gleichzeitig eine OBERGRENZE
+# für |R| -- und beeinflusst direkt, welche Recall-Werte überhaupt erreichbar
+# sind:
+#
+#   Recall@k = |Treffer in Top-k| / |R|
+#
+# Ist |R| GRÖSSER als der Evaluations-Cutoff k, ist Recall@k mathematisch
+# gedeckelt (bei |R| = 15 und k = 10 sind maximal 10/15 = 66,7 % erreichbar --
+# unabhängig davon, wie gut die Pipeline ist). Der alte Wert 15 in Kombination
+# mit Recall@10 hat also strukturell ein Drittel des Recalls verschenkt.
+#
+# Für eine Evaluation auf Recall@100 muss die Qrels-Tiefe mindestens 100
+# betragen, sonst passiert das Umgekehrte: |R| < k macht Recall@100 trivial
+# hoch und damit nichtssagend.
+#
+# WICHTIG: Das Anheben des Caps ERFINDET keine Relevanz. Es hebt nur die
+# Deckelung auf. Wie viele Jobs tatsächlich in die Qrels kommen, entscheidet
+# weiterhin allein relevance() zusammen mit MIN_RELEVANCE_SCORE -- liefert die
+# Heuristik für eine Query nur 8 Treffer über der Schwelle, bleiben es 8.
+# Die tatsächliche |R|-Verteilung wird am Ende ausgegeben (siehe SUMMARY).
+TOP_K_PER_QUERY = args.top_k
+
 # Mindest-Score, ab dem ein Job überhaupt als relevant gilt
 # (auf 2 angehoben, da Score 1 vorher schon durch einen einzigen
 # zufälligen Keyword-Treffer erreichbar war -> zu viel Rauschen)
-MIN_RELEVANCE_SCORE = 2
-# Anzahl zufälliger Negativ-Beispiele (Score 0) pro Query
-NEGATIVE_SAMPLES = 10
+MIN_RELEVANCE_SCORE = args.min_score
+
+# Anzahl zufälliger Negativ-Beispiele (Score 0) pro Query.
+# Skaliert mit TOP_K_PER_QUERY: bei tieferen Qrels braucht das LTR-Training
+# (XGB-Fusion) entsprechend mehr harte Negative, damit das Positiv/Negativ-
+# Verhältnis nicht kippt.
+NEGATIVE_SAMPLES = args.negatives
 
 # Verbesserte Schwellwerte für bessere Präzision und Recall
 WEIGHTED_OVERLAP_SCORE_2_STRICT = 18.0
@@ -773,6 +819,22 @@ if SIZE and SIZE != "full":
 
 print(f"Stellen geladen: {len(records)}")
 
+# Sanity-Check: eine Qrels-Tiefe, die größer ist als der Corpus, ist sinnlos --
+# und eine Corpus-Größe nahe TOP_K_PER_QUERY macht Recall@100 bedeutungslos,
+# weil dann ein großer Teil des Corpus als relevant markiert werden könnte.
+if TOP_K_PER_QUERY >= len(records):
+    print(
+        f"WARNUNG: --top-k ({TOP_K_PER_QUERY}) ist >= Corpus-Größe ({len(records)}). "
+        f"Damit ist Recall@k praktisch bedeutungslos. Corpus vergrößern oder "
+        f"--top-k senken."
+    )
+elif TOP_K_PER_QUERY > len(records) * 0.1:
+    print(
+        f"WARNUNG: --top-k ({TOP_K_PER_QUERY}) entspricht mehr als 10 % des "
+        f"Corpus ({len(records)} Stellen). Ein so großer relevanter Anteil ist "
+        f"für eine IR-Evaluation untypisch und verzerrt die Precision-Werte."
+    )
+
 # =====================================================
 # ORTS-VOKABULAR (muss vor VORVERARBEITUNG stehen, BUGFIX 3-Folgefehler)
 # =====================================================
@@ -868,6 +930,15 @@ for idx, rec in enumerate(records):
         "bewerbungsprozess": bewerbungsprozess,
         "anzahl_posten":     anzahl_posten,
     })
+
+# Zentraler _id -> Job-Lookup. Ersetzt die bisherigen
+# `next(x for x in processed if x["_id"] == docid)`-Scans, die bei jedem
+# Aufruf linear über den gesamten Corpus liefen. Im Negative-Sampling stand
+# ein solcher Scan als Sortier-Key -- also O(n) INNERHALB eines Sorts über
+# bis zu n Kandidaten, pro Query. Mit TOP_K_PER_QUERY = 100 und
+# NEGATIVE_SAMPLES = 50 wächst der Kandidatenpool deutlich, wodurch dieser
+# Pfad ohne Index zum dominierenden Laufzeitfaktor des ganzen Skripts wird.
+BY_ID = {p["_id"]: p for p in processed}
 
 # =====================================================
 # CORPUS
@@ -989,7 +1060,7 @@ def _normalize_query_text(text):
         text,
         flags=re.IGNORECASE
     ).strip()
-    
+
     # Entfernt typische Location-Boilerplate
     text = re.sub(
         r"\b(?:Umkreis|Umschwung|im\s+Umkreis|in\s+der\s+Nähe)\s+(?:von|um)\s+\d+\s*km\b",
@@ -997,7 +1068,7 @@ def _normalize_query_text(text):
         text,
         flags=re.IGNORECASE
     ).strip()
-    
+
     # Entfernt "Wohnort STADT" / "wohnhaft in STADT"
     text = re.sub(
         r"\b(?:Wohnort|wohnhaft|wohne|wohnen)\s+\w+",
@@ -1019,7 +1090,7 @@ def _normalize_query_text(text):
     }
     for pattern, replacement in replacements.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-    
+
     return text
 
 def extract_query_keywords(text, n=25):
@@ -1036,10 +1107,10 @@ def extract_query_keywords(text, n=25):
         normalized = normalized.replace(span, " ")
 
     keywords = extract_keywords(normalized, n=n)
-    
+
     # Entfernt Query-spezifisches Boilerplate aus den Keywords
     filtered = [k for k in keywords if k.lower() not in QUERY_BOILERPLATE]
-    
+
     return filtered if filtered else keywords
 
 def extract_query_locations(text):
@@ -1179,23 +1250,23 @@ def job_keyword_weights(p):
     for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", p["title"]):
         if w.lower() not in STOPWORDS and w.lower() not in QUERY_BOILERPLATE:
             add(w, 2.5)
-    
+
     # Aufgabenbereiche haben hohe Signifikanz
     for a in p["aufgaben"]:
         add(a, 2.5)
         for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", a):
             add(w, 1.5)
-    
+
     # Fachrichtung ist sehr spezifisch
     if p["fachrichtung"]:
         add(p["fachrichtung"], 2.5)
         for w in re.findall(r"[A-Za-zÄÖÜäöüß]{5,}", p["fachrichtung"]):
             add(w, 1.5)
-    
+
     # Description Keywords weniger gewichtet (viel generisches Zeug darin)
     for kw in p["desc_kws"]:
         add(kw, 0.8)
-    
+
     return weights
 
 for p in processed:
@@ -1235,22 +1306,22 @@ def idf(term):
     """
     df = _DOC_FREQ.get(term, 0)
     base_idf = math.log((_N_DOCS + 1) / (df + 1)) + 1.0
-    
+
     # Boost für Tech-Begriffe und Domain-Keywords
     boost = 0.0
     if term.lower() in SHORT_TECH_TERMS:
         boost += 0.5
-    
+
     # Check Domain Keywords
     for domain, keywords in DOMAIN_KEYWORDS.items():
         if term.lower() in keywords:
             boost += 0.3
             break
-    
+
     # Penalty für False-Match Keywords
     if term.lower() in FALSE_MATCH_KEYWORDS:
         boost -= 0.4
-    
+
     return base_idf + boost
 
 
@@ -1360,9 +1431,17 @@ def relevance(qinfo, p):
 # QRELS GENERIEREN
 # =====================================================
 
-print("Berechne Qrels (Keyword-Heuristik)...")
+print(f"Berechne Qrels (Keyword-Heuristik, top-k={TOP_K_PER_QUERY}, "
+      f"min-score={MIN_RELEVANCE_SCORE}, negatives={NEGATIVE_SAMPLES})...")
 
 qrels = []
+# Pro Query: wie viele relevante Dokumente (rel > 0) tatsächlich in den Qrels
+# gelandet sind. Basis für die |R|-Statistik im SUMMARY -- die entscheidende
+# Zahl, um zu beurteilen, ob ein Recall@k-Wert überhaupt aussagekräftig ist.
+relevant_counts = {}
+capped_queries = []
+fallback_queries = []
+
 for qid, qinfo in query_index.items():
     scored = []
     for p in processed:
@@ -1388,6 +1467,7 @@ for qid, qinfo in query_index.items():
     # ohne Qrels bleibt, wenn wirklich gar kein inhaltliches Signal
     # extrahiert werden konnte.
     if not scored and (qinfo.get("domains") or qinfo.get("keywords")):
+        fallback_queries.append(qid)
         geo_constraints = qinfo.get("geo_constraints") or []
         fallback = []
         for p in processed:
@@ -1434,39 +1514,58 @@ for qid, qinfo in query_index.items():
     # Input-Datei entschieden ("Top 15" waren bei Gleichstand zufällig).
     scored.sort(key=lambda x: (x[1], x[2]), reverse=True)
 
-    for docid, score, _overlap in scored[:TOP_K_PER_QUERY]:
+    # Diagnose: Wurde die Query durch TOP_K_PER_QUERY beschnitten? Für jede
+    # solche Query ist |R| künstlich gedeckelt -- die Heuristik hätte mehr
+    # relevante Jobs geliefert. Das ist genau der Fall, in dem der gemessene
+    # Recall zu niedrig ausfällt, ohne dass die Pipeline schuld ist.
+    if len(scored) > TOP_K_PER_QUERY:
+        capped_queries.append((qid, len(scored)))
+
+    selected = scored[:TOP_K_PER_QUERY]
+    for docid, score, _overlap in selected:
         qrels.append((qid, docid, score))
 
+    relevant_counts[qid] = len(selected)
+
     relevant_ids = {d for d, _, _ in scored}
-    
+
     # Verbesserte Negative-Sampling: Vermeidet zu-ähnliche Jobs, die häufig
     # für mehrere Queries relevant sind (z.B. generische "Ausbildung 2026")
     # Diese würden das Modell verwirren ("warum ist das für q1 positiv, aber
     # für q5 negativ?"). Stattdessen bevorzugen wir echte False-Negatives,
     # die textlich einigermaßen passend wirken, aber nicht relevant sind.
+    #
+    # WICHTIG: Ausgeschlossen wird gegen `relevant_ids` (ALLE Jobs über der
+    # Schwelle), nicht nur gegen die geschriebenen Top-k. Sonst würde ein Job,
+    # den die Heuristik als relevant einstuft, der aber knapp aus den Top-k
+    # gefallen ist, als Negativ-Beispiel mit rel=0 in die Qrels geschrieben --
+    # ein aktiv falsches Label statt einer harmlosen Auslassung.
     negative_candidates = [
-        p["_id"] for p in processed 
+        p["_id"] for p in processed
         if p["_id"] not in relevant_ids
     ]
-    
+
     # Gewichte negative Samples: Jobs, die auch seltene Keywords mit der Query
     # teilen, bekommen höhere Priorität als Sampling-Quelle (besseres Training)
     if negative_candidates:
         def similarity_to_query(docid):
-            p = next(x for x in processed if x["_id"] == docid)
-            shared = len(qinfo["keywords"] & p["job_kw_set"])
-            return shared
-        
+            # PERFORMANCE: nutzt den BY_ID-Index statt eines linearen Scans
+            # über `processed`. Als Sortier-Key wurde die alte Variante pro
+            # Vergleich einmal ausgeführt -- bei größeren Kandidatenpools
+            # (Folge des höheren TOP_K/NEGATIVE_SAMPLES) war das der mit
+            # Abstand teuerste Teil des Skripts.
+            return len(qinfo["keywords"] & BY_ID[docid]["job_kw_set"])
+
         # Sortiere nach Ähnlichkeit (absteigend), bevorzuge schwach-ähnliche
         sorted_negatives = sorted(
-            negative_candidates, 
-            key=similarity_to_query, 
+            negative_candidates,
+            key=similarity_to_query,
             reverse=True
         )
         # Nehme aus den Top-Ähnlichen, aber randomisiere noch etwas
         sample_pool = sorted_negatives[:min(len(sorted_negatives), NEGATIVE_SAMPLES * 5)]
         sampled = random.sample(sample_pool, min(NEGATIVE_SAMPLES, len(sample_pool)))
-        
+
         for neg in sampled:
             qrels.append((qid, neg, 0))
 
@@ -1488,7 +1587,7 @@ with open(OUTPUT_QRELS, "w", encoding="utf-8") as f:
 # =====================================================
 
 avg_qrels = len(qrels) / len(queries) if queries else 0
-queries_without_hits = [qid for qid in queries if not any(q == qid and s > 0 for q, _, s in qrels)]
+queries_without_hits = sorted(qid for qid, n in relevant_counts.items() if n == 0)
 
 print(f"\n--- Ergebnis ---")
 print(f"Stellen (Corpus):       {len(processed)}")
@@ -1497,17 +1596,49 @@ print(f"Qrels-Einträge:         {len(qrels)}")
 print(f"Ø Qrels/Query:          {avg_qrels:.1f}")
 print(f"Queries ohne Treffer:   {len(queries_without_hits)}")
 if queries_without_hits:
-    print(f"  -> IDs: {', '.join(sorted(queries_without_hits))}")
+    print(f"  -> IDs: {', '.join(queries_without_hits)}")
+if fallback_queries:
+    print(f"Queries via Fallback:   {len(fallback_queries)} "
+          f"({', '.join(sorted(fallback_queries))})")
 print(f"Gespeichert in:         {OUTPUT_DIR}")
 
-print(f"\n--- Beispiel: Top-Treffer für die ersten 5 Queries ---")
-for qid in sorted(queries.keys()):
-    top = sorted(
-        [(d, s) for q, d, s in qrels if q == qid and s > 0],
-        key=lambda x: x[1], reverse=True
-    )[:3]
+# ── |R|-Verteilung: die entscheidende Kennzahl für die Interpretation von ────
+# Recall@k. Recall@k ist nach oben durch min(k, |R|) / |R| begrenzt. Ist der
+# Median von |R| größer als der Evaluations-Cutoff, ist ein niedriger Recall
+# KEINE Aussage über die Pipeline, sondern eine Eigenschaft der Qrels.
+counts = sorted(relevant_counts.values())
+if counts:
+    print(f"\n--- |R|-Verteilung (relevante Docs pro Query) ---")
+    print(f"Min / Median / Max:     {counts[0]} / {statistics.median(counts):.0f} / {counts[-1]}")
+    print(f"Mittelwert:             {statistics.mean(counts):.1f}")
+    for cutoff in (10, 20, 50, 100):
+        # Theoretisch maximal erreichbarer Recall@cutoff, gemittelt über alle
+        # Queries mit mindestens einem relevanten Dokument.
+        nonzero = [c for c in counts if c > 0]
+        if not nonzero:
+            continue
+        ceiling = statistics.mean(min(cutoff, c) / c for c in nonzero)
+        print(f"Max. erreichbarer Recall@{cutoff:<4} {ceiling:.3f}")
+
+if capped_queries:
+    print(f"\nWARNUNG: {len(capped_queries)} Query(s) wurden durch --top-k "
+          f"({TOP_K_PER_QUERY}) beschnitten -- die Heuristik hätte mehr "
+          f"relevante Jobs geliefert. Für diese Queries ist |R| künstlich "
+          f"gedeckelt:")
+    for qid, n in sorted(capped_queries, key=lambda x: -x[1])[:10]:
+        print(f"  {qid}: {n} Treffer -> auf {TOP_K_PER_QUERY} gekürzt")
+
+SHOW_EXAMPLES = 5
+print(f"\n--- Beispiel: Top-Treffer für die ersten {SHOW_EXAMPLES} Queries ---")
+qrels_by_query = {}
+for q, d, s in qrels:
+    if s > 0:
+        qrels_by_query.setdefault(q, []).append((d, s))
+
+for qid in sorted(queries.keys())[:SHOW_EXAMPLES]:
+    top = sorted(qrels_by_query.get(qid, []), key=lambda x: x[1], reverse=True)[:3]
     preview = queries[qid][:80].replace("\n", " ")
     print(f"  {qid} ({preview}...):")
     for docid, score in top:
-        job = next(p for p in processed if p["_id"] == docid)
+        job = BY_ID[docid]
         print(f"      [{score}] {job['title']} ({job['ort'] or job['bundesland']})")
