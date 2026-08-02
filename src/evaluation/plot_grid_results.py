@@ -28,6 +28,7 @@ import pandas as pd
 
 from src.evaluation.plots import (
     generate_clean_plot_suite,
+    plot_bootstrap_distribution,
 )
 
 
@@ -63,6 +64,18 @@ def load_per_query(path: Path, k: int):
         }
         for item in data
     }
+
+
+def _bootstrap_samples_for_pair(before_results, after_results, metric):
+    shared_qids = sorted(set(before_results) & set(after_results))
+    samples = []
+    for qid in shared_qids:
+        before_value = before_results[qid].get(metric)
+        after_value = after_results[qid].get(metric)
+        if before_value is None or after_value is None:
+            continue
+        samples.append(float(after_value) - float(before_value))
+    return samples
 
 
 def main():
@@ -122,14 +135,57 @@ def main():
         safe = tag.replace("+", "_")
         json_path = result_dir / f"{safe}__k{args.k}.json"
         if json_path.exists():
-            per_query_by_tag[tag] = load_per_query(json_path, args.k)
+            per_query_by_tag[f"{tag}__k{args.k}"] = load_per_query(json_path, args.k)
         else:
             print(f"[WARN] Keine per-Query-Datei für '{tag}' bei k={args.k} gefunden ({json_path}), übersprungen.")
+
+    # Bootstrap-Plot: bestes Modell gegen das stärkste Baseline-Modell.
+    if per_query_by_tag:
+        ranked = df.sort_values(ndcg_col, ascending=False)
+        best_row = None
+        baseline_row = None
+
+        for _, row in ranked.iterrows():
+            tag = row["model"]
+            tag_key = f"{tag}__k{args.k}"
+            if tag_key in per_query_by_tag and best_row is None:
+                best_row = row
+            if baseline_row is None and not bool(row.get("qe", False)) and not bool(row.get("kg", False)) and not bool(row.get("ce", False)) and int(row.get("pp_stage", 0)) == 0:
+                baseline_row = row
+            if best_row is not None and baseline_row is not None:
+                break
+
+        if best_row is not None and baseline_row is not None:
+            best_tag = best_row["model"]
+            baseline_tag = baseline_row["model"]
+            best_key = f"{best_tag}__k{args.k}"
+            baseline_key = f"{baseline_tag}__k{args.k}"
+
+            if best_key in per_query_by_tag and baseline_key in per_query_by_tag:
+                samples = _bootstrap_samples_for_pair(
+                    per_query_by_tag[baseline_key],
+                    per_query_by_tag[best_key],
+                    ndcg_col,
+                )
+                if samples:
+                    plot_bootstrap_distribution(
+                        samples,
+                        save_path=str(result_dir / f"bootstrap_distribution_k{args.k}.png"),
+                        title=f"Bootstrap-Verteilung: {best_tag} vs. {baseline_tag}",
+                        metric_label=f"Δ {ndcg_col}",
+                        reference=0.0,
+                    )
+                else:
+                    print("[WARN] Keine gemeinsamen Query-Werte für den Bootstrap-Plot gefunden.")
+            else:
+                print("[WARN] Bootstrap-Plot übersprungen, weil bestes oder Baseline-Per-Query-File fehlt.")
+        else:
+            print("[WARN] Bootstrap-Plot übersprungen, weil kein geeignetes Best-/Baseline-Paar gefunden wurde.")
 
     print("\n=== RESULTS ===")
     print(df.sort_values(ndcg_col, ascending=False))
 
-    generate_clean_plot_suite(df, output_dir=result_dir, k=args.k, top_n=10)
+    generate_clean_plot_suite(df, output_dir=str(result_dir), k=args.k)
 
     print("\nPlot regenerated.")
 

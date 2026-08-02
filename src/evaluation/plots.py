@@ -2,6 +2,7 @@ import glob
 import os
 import re
 from pathlib import Path
+import textwrap
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -38,6 +39,113 @@ def clear_existing_plot_files(output_dirs):
                     path.unlink()
 
 
+def _select_case_study_query_ids(before_results, after_results, metric=None, max_queries=2):
+    shared_qids = sorted(set(before_results) & set(after_results))
+    if not shared_qids:
+        return []
+
+    if metric is None:
+        metric = next((key for key in after_results[shared_qids[0]].keys() if key.startswith("nDCG@")), None)
+    if metric is None:
+        metric = next((key for key in after_results[shared_qids[0]].keys() if re.match(r"^(Precision|Recall|F1|MRR|nDCG)@\d+$", key)), None)
+
+    if metric is None:
+        return shared_qids[:max_queries]
+
+    scored = []
+    for qid in shared_qids:
+        before_value = float(before_results[qid].get(metric, 0.0))
+        after_value = float(after_results[qid].get(metric, 0.0))
+        scored.append((after_value - before_value, qid))
+
+    scored.sort(reverse=True)
+    return [qid for _, qid in scored[:max_queries]]
+
+
+def _format_hit(hit):
+    if not hit:
+        return "-"
+
+    parts = [f"{hit.get('rank', '?')}. {hit.get('doc_id', '-')}"]
+    score = hit.get("score")
+    if score is not None:
+        parts.append(f"score={score:.4f}")
+
+    title = hit.get("title") or ""
+    if title:
+        parts.append(textwrap.fill(title, width=42))
+
+    if hit.get("relevant"):
+        parts.append("relevant")
+
+    return "\n".join(parts)
+
+
+def plot_top_n_ranking(
+    before_results,
+    after_results,
+    save_path="results/plots/case_study_top5.png",
+    query_ids=None,
+    metric=None,
+    top_n=5,
+    max_queries=2,
+):
+    """Render a compact before/after case-study table for one or two queries.
+
+    before_results and after_results are expected to be dicts keyed by query_id,
+    with normalized per-query entries as written by run_pipeline_grid.py.
+    """
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    if query_ids is None:
+        query_ids = _select_case_study_query_ids(before_results, after_results, metric=metric, max_queries=max_queries)
+
+    if not query_ids:
+        raise ValueError("No shared query ids found for the case-study table")
+
+    fig, axes = plt.subplots(len(query_ids), 1, figsize=(16, 4.3 * len(query_ids)))
+    if len(query_ids) == 1:
+        axes = [axes]
+
+    for ax, qid in zip(axes, query_ids):
+        before = before_results[qid]
+        after = after_results[qid]
+        query_text = after.get("original_query_text") or after.get("query_text") or before.get("query_text") or qid
+
+        before_hits = before.get("top_hits", [])[:top_n]
+        after_hits = after.get("top_hits", [])[:top_n]
+
+        rows = []
+        for rank in range(top_n):
+            rows.append([
+                str(rank + 1),
+                _format_hit(before_hits[rank]) if rank < len(before_hits) else "-",
+                _format_hit(after_hits[rank]) if rank < len(after_hits) else "-",
+            ])
+
+        table = ax.table(
+            cellText=rows,
+            colLabels=["Rank", "Vorher", "Nachher"],
+            cellLoc="left",
+            loc="center",
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(8.5)
+        table.scale(1, 1.8)
+
+        ax.set_title(f"Fallstudie {qid}: {query_text}", loc="left", fontsize=13, pad=16)
+        ax.axis("off")
+
+    fig.suptitle("Top-5-Treffern vorher/nachher", y=1.01, fontsize=15, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[OK] Saved case-study table to {save_path}")
+    return query_ids
+
+
 apply_clean_theme()
 
 
@@ -72,6 +180,15 @@ PP_STAGE_ORDER = [
     "spelling_variant_normalization",
     "compound_splitting",
 ]
+
+
+PP_STAGE_PLOT_LABELS = {
+    1: "1 Rechtschreibkorrektur",
+    2: "2 Abkürzungen",
+    3: "3 Behördensprache",
+    4: "4 Schreibvarianten",
+    5: "5 Komposita-Splitting",
+}
 
 
 def strip_pp_suffix(model_name: str) -> str:
@@ -118,7 +235,7 @@ def plot_metrics(df, save_path="results/plots/results_grouped.png", sort_by=None
 
     plt.xticks(x + width, models, rotation=45, ha="right")
     plt.ylabel("Score")
-    title = "Retrieval Model Comparison"
+    title = "Retrieval Modell Vergleich"
     if total > len(models):
         title += f" (Top {len(models)} von {total}, sortiert nach {sort_by})"
     plt.title(title)
@@ -203,21 +320,9 @@ def plot_base_model_comparison(
             edgecolor="#2f2f2f",
         )
 
-        if metric_name == metric:
-            for bar in bars:
-                height = bar.get_height()
-                plt.text(
-                    bar.get_x() + bar.get_width() / 2,
-                    height + max(0.001, height * 0.01),
-                    f"{height:.3f}",
-                    ha="center",
-                    va="bottom",
-                    fontsize=9,
-                )
-
     plt.xticks(x + width * 2, [labels.get(model, model.upper()) for model in grouped.index], rotation=0)
     plt.ylabel("Score")
-    plt.title("Base Model Comparison")
+    plt.title("Basis-Retriever Vergleich")
     plt.legend()
 
     ymax = grouped[metrics].max().max()
@@ -228,1033 +333,186 @@ def plot_base_model_comparison(
 
     print(f"[OK] Saved base model comparison plot to {save_path}")
 
-# =====================================================
-# DELTA PLOT (KG / QE IMPACT)
-# =====================================================
-def plot_delta_effects(
+
+def plot_preprocessing_gain(
     df,
-    metric="nDCG@10",
-    save_path=None
-):
-
-    if save_path is None:
-        save_path = (
-            f"results/plots/"
-            f"delta_{metric.replace('@', '_')}.png"
-        )
-
-    os.makedirs(
-        os.path.dirname(save_path),
-        exist_ok=True
-    )
-
-    # =========================
-    # helper: parse model name
-    # =========================
-    def parse(model):
-        return {
-            "base": (
-                strip_pp_suffix(model)  # ersetzt "+pp"-Substring-Replace,
-                .replace("+kg", "")     # da der Suffix jetzt z.B.
-                .replace("+qe", "")     # "+pp_compound_splitting" heißt
-                .replace("+ce", "")
-            ),
-            "kg": "+kg" in model,
-            "qe": "+qe" in model,
-        }
-
-    df = df.copy()
-
-    parsed = (
-        df["model"]
-        .apply(parse)
-        .apply(pd.Series)
-    )
-
-    # df kann bereits eigene kg/qe/base-Spalten enthalten (z.B. wenn der
-    # Aufrufer diese Flags schon mitliefert, wie run_pipeline_grid.py es
-    # tut) -- ohne dieses Drop würde pd.concat doppelte Spaltennamen
-    # erzeugen und nachfolgende df["kg"]-Zugriffe würden mit
-    # "cannot reindex on an axis with duplicate labels" abstürzen.
-    df = df.drop(
-        columns=[c for c in parsed.columns if c in df.columns]
-    )
-
-    df = pd.concat(
-        [df, parsed],
-        axis=1
-    )
-
-    # =========================
-    # split models
-    # =========================
-    base_df = df[
-        (df["kg"] == False)
-        & (df["qe"] == False)
-    ]
-
-    kg_df = df[
-        df["kg"] == True
-    ]
-
-    qe_df = df[
-        df["qe"] == True
-    ]
-
-    # =========================
-    # aggregate metric
-    # =========================
-    base = (
-        base_df
-        .groupby("base")[metric]
-        .mean()
-    )
-
-    kg = (
-        kg_df
-        .groupby("base")[metric]
-        .mean()
-    )
-
-    qe = (
-        qe_df
-        .groupby("base")[metric]
-        .mean()
-    )
-
-    # =========================
-    # align indexes safely
-    # =========================
-    common = (
-        base.index
-        .intersection(kg.index)
-        .intersection(qe.index)
-    )
-
-    if len(common) == 0:
-        print(
-            f"[WARN] No common models found for {metric}"
-        )
-        return
-
-    base = base.loc[common]
-    kg = kg.loc[common]
-    qe = qe.loc[common]
-
-    # =========================
-    # calculate gains
-    # =========================
-    delta_kg = kg - base
-    delta_qe = qe - base
-
-    x = np.arange(len(common))
-
-    # =========================
-    # plot
-    # =========================
-    plt.figure(figsize=(12, 6))
-
-    plt.bar(
-        x - 0.2,
-        delta_kg.values,
-        width=0.4,
-        label="KG gain"
-    )
-
-    plt.bar(
-        x + 0.2,
-        delta_qe.values,
-        width=0.4,
-        label="QE gain"
-    )
-
-    plt.axhline(
-        0,
-        color="black",
-        linewidth=1
-    )
-
-    plt.xticks(
-        x,
-        common,
-        rotation=45,
-        ha="right"
-    )
-
-    plt.ylabel(f"Δ {metric}")
-    plt.title(
-        f"Component Impact: KG vs QE ({metric})"
-    )
-
-    plt.legend()
-
-    plt.tight_layout()
-
-    plt.savefig(
-        save_path,
-        dpi=300,
-        bbox_inches="tight"
-    )
-
-    plt.close()
-
-    print(
-        f"[OK] Saved delta plot to {save_path}"
-    )
-
-# =====================================================
-# HEATMAP
-# =====================================================
-def plot_heatmap(df, save_path="results/plots/results_heatmap.png", k=10, top_n=20):
-    """Heatmap der besten `top_n` Konfigurationen nach nDCG@k. Mit allen
-    Grid-Zeilen (teils >200) wird die Heatmap sowohl in der Zeilenzahl als
-    auch in den Zell-Annotationen unlesbar, daher hier auf die Top-N
-    beschränkt (annot bleibt an, da die Werte bei dieser Größe noch lesbar
-    sind)."""
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    metrics = build_metrics(k)
-    total = len(df)
-    top_df = df.sort_values(by=f"nDCG@{k}", ascending=False).head(top_n)
-    heatmap_df = top_df.set_index("model")[metrics]
-
-    plt.figure(figsize=(10, max(6, 0.4 * len(heatmap_df) + 2)))
-
-    sns.heatmap(
-        heatmap_df,
-        annot=True,
-        fmt=".3f",
-        cmap="viridis"
-    )
-
-    title = "Retrieval Performance Heatmap"
-    if total > len(heatmap_df):
-        title += f" (Top {len(heatmap_df)} von {total} nach nDCG@{k})"
-    plt.title(title)
-    plt.xlabel("Metric")
-    plt.ylabel("Model")
-
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved heatmap to {save_path}")
-
-
-def plot_radar(df, save_path="results/plots/results_radar.png", k=10, top_n=5):
-    """Radar-Chart der besten `top_n` Konfigurationen nach nDCG@k.
-
-    Die Metriken werden vorher min-max-normalisiert (über alle Zeilen von
-    df, nicht nur die Top-N), weil MRR@k typischerweise deutlich höher
-    liegt als Precision/Recall/F1/nDCG@k (andere Größenordnung) und auf
-    einer gemeinsamen Rohwert-Achse die anderen Metriken visuell auf einen
-    Punkt in der Mitte zusammenschrumpfen -- die Form des Radars wurde
-    dadurch fast nur von MRR bestimmt. Normalisiert zeigt jede Achse, wo
-    eine Konfiguration relativ zur besten/schlechtesten im Datensatz steht.
-    """
-
-    metrics = build_metrics(k)
-
-    mins = df[metrics].min()
-    ranges = (df[metrics].max() - mins).replace(0, 1)
-    normalized = (df[metrics] - mins) / ranges
-
-    best_idx = df.sort_values(f"nDCG@{k}", ascending=False).head(top_n).index
-
-    labels = metrics
-    angles = np.linspace(
-        0,
-        2 * np.pi,
-        len(labels),
-        endpoint=False
-    ).tolist()
-
-    angles += angles[:1]
-
-    fig, ax = plt.subplots(
-        figsize=(8, 8),
-        subplot_kw=dict(polar=True)
-    )
-
-    for idx in best_idx:
-
-        values = [
-            normalized.loc[idx, m]
-            for m in metrics
-        ]
-
-        values += values[:1]
-
-        ax.plot(
-            angles,
-            values,
-            label=df.loc[idx, "model"]
-        )
-
-    ax.set_ylim(0, 1)
-    ax.set_xticks(angles[:-1])
-    ax.set_xticklabels(labels)
-
-    plt.title(f"Top {len(best_idx)} Konfigurationen (Metriken min-max-normalisiert)", y=1.08)
-    plt.legend(
-        loc="upper left",
-        bbox_to_anchor=(1.15, 1.0)
-    )
-
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved radar chart to {save_path}")
-
-
-def plot_component_importance(
-    df,
-    save_path="results/plots/component_importance.png",
-    k=10
-):
-
-    metrics = build_metrics(k)
-
-    components = [
-        "qe",
-        "kg",
-        "ce"
-    ]
-
-    data = []
-
-    for comp in components:
-
-        enabled = df[df[comp] == True]
-        disabled = df[df[comp] == False]
-
-        for metric in metrics:
-
-            gain = (
-                enabled[metric].mean()
-                - disabled[metric].mean()
-            )
-
-            data.append([
-                comp,
-                metric,
-                gain
-            ])
-
-    imp_df = pd.DataFrame(
-        data,
-        columns=[
-            "component",
-            "metric",
-            "gain"
-        ]
-    )
-
-    pivot = imp_df.pivot(
-        index="component",
-        columns="metric",
-        values="gain"
-    )
-
-    plt.figure(figsize=(10, 5))
-
-    sns.heatmap(
-        pivot,
-        annot=True,
-        center=0,
-        cmap="RdYlGn"
-    )
-
-    plt.title("Average Component Contribution")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300)
-    plt.close()
-
-    print(f"[OK] Saved component importance heatmap to {save_path}")
-
-
-# =====================================================
-# HORIZONTALES RANKING (Top-N Modelle)
-# =====================================================
-def plot_top_n_ranking(
-    df,
-    metric="nDCG@10",
-    top_n=10,
-    save_path=None
-):
-    """Horizontales Balkendiagramm der Top-N Modelle für eine einzelne Metrik.
-    Gut geeignet als kompakte 'Best model'-Abbildung im Ergebniskapitel."""
-
-    if save_path is None:
-        save_path = (
-            f"results/plots/top{top_n}_{metric.replace('@', '_')}.png"
-        )
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    top_df = (
-        df.sort_values(by=metric, ascending=False)
-        .head(top_n)
-        .iloc[::-1]  # kleinster oben -> größter unten für horizontalen Barplot
-    )
-
-    plt.figure(figsize=(10, 0.5 * len(top_df) + 2))
-
-    bars = plt.barh(
-        top_df["model"],
-        top_df[metric],
-        color=sns.color_palette("viridis", len(top_df))
-    )
-
-    for bar, value in zip(bars, top_df[metric]):
-        plt.text(
-            value,
-            bar.get_y() + bar.get_height() / 2,
-            f" {value:.3f}",
-            va="center"
-        )
-
-    plt.xlabel(metric)
-    plt.title(f"Top {top_n} Modelle nach {metric}")
-
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved top-{top_n} ranking plot to {save_path}")
-
-
-# =====================================================
-# METRIK-KORRELATIONSHEATMAP
-# =====================================================
-def plot_metric_correlation(
-    df,
-    save_path="results/plots/metric_correlation.png",
-    k=10
-):
-    """Zeigt, wie stark die einzelnen Metriken über alle Modellkonfigurationen
-    hinweg miteinander korrelieren (z.B. um Redundanz zwischen Precision/F1
-    zu diskutieren)."""
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    metrics = build_metrics(k)
-    corr = df[metrics].corr()
-
-    plt.figure(figsize=(7, 6))
-
-    sns.heatmap(
-        corr,
-        annot=True,
-        fmt=".2f",
-        cmap="coolwarm",
-        vmin=-1,
-        vmax=1,
-        square=True
-    )
-
-    plt.title("Korrelation zwischen Evaluationsmetriken")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved metric correlation heatmap to {save_path}")
-
-
-# =====================================================
-# PRECISION-RECALL TRADEOFF SCATTER
-# =====================================================
-def plot_precision_recall_scatter(
-    df,
-    size_metric=None,
-    save_path="results/plots/precision_recall_scatter.png",
+    save_path="results/plots/preprocessing_gain.png",
     k=10,
-    label_top_n=6
+    model_order=None,
 ):
-    """Scatterplot Precision vs. Recall (für den gewählten k-Wert),
-    Punktgröße kodiert eine dritte Metrik (Standard: nDCG@k). Nützlich um
-    den klassischen Precision/Recall-Tradeoff zwischen Modellvarianten
-    sichtbar zu machen.
-
-    Beschriftet werden nur die `label_top_n` Punkte mit dem höchsten
-    size_metric-Wert -- bei hunderten Grid-Konfigurationen überlagern sich
-    sonst alle Modellnamen zu einer unlesbaren schwarzen Fläche."""
+    """Plot the mean gain from preprocessing over the baseline stage."""
 
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
     recall_col = f"Recall@{k}"
-    precision_col = f"Precision@{k}"
-    f1_col = f"F1@{k}"
-    if size_metric is None:
-        size_metric = f"nDCG@{k}"
+    ndcg_col = f"nDCG@{k}"
+    required_cols = ["model", "pp_stage", "qe", "kg", "ce", recall_col, ndcg_col]
+    missing = [col for col in required_cols if col not in df.columns]
+    if missing:
+        raise ValueError(f"Missing columns for preprocessing gain plot: {missing}")
 
-    plt.figure(figsize=(9, 7.5))
+    if model_order is None:
+        model_order = ["bm25", "dense", "rrf", "alpha", "xgb"]
 
-    sizes = 200 * (df[size_metric] / df[size_metric].max())
+    data = df.copy()
+    data["model"] = data["model"].astype(str)
+    data["base_model"] = data["model"].str.lower().str.split("+").str[0]
+    data = data[data["base_model"].isin(model_order)].copy()
 
-    scatter = plt.scatter(
-        df[recall_col],
-        df[precision_col],
-        s=sizes,
-        c=df[f1_col],
-        cmap="plasma",
-        alpha=0.8,
-        edgecolors="black",
-        linewidths=0.5
+    if data.empty:
+        raise ValueError("No rows found for the requested base models")
+
+    data["config_key"] = data[["base_model", "qe", "kg", "ce"]].astype(str).agg("|".join, axis=1)
+
+    baseline = (
+        data[data["pp_stage"] == 0][["config_key", recall_col, ndcg_col]]
+        .rename(columns={recall_col: f"{recall_col}_baseline", ndcg_col: f"{ndcg_col}_baseline"})
     )
 
-    # Top-Konfigurationen liegen in Recall/Precision oft fast übereinander
-    # (near-duplicate Varianten), deshalb werden die Label-Offsets pro Punkt
-    # gestaffelt statt alle am selben (4, 4)-Versatz zu platzieren -- sonst
-    # überlagern sich gerade die interessantesten (besten) Labels am meisten.
-    to_label = df.sort_values(size_metric, ascending=False).head(label_top_n)
-    for i, (_, row) in enumerate(to_label.iterrows()):
-        plt.annotate(
-            row["model"],
-            (row[recall_col], row[precision_col]),
-            fontsize=8,
-            xytext=(15, 30 + 16 * i),
-            textcoords="offset points",
-            arrowprops=dict(arrowstyle="-", color="gray", lw=0.6),
-        )
+    if baseline.empty:
+        raise ValueError("No baseline rows (pp_stage == 0) available for preprocessing gain plot")
 
-    cbar = plt.colorbar(scatter)
-    cbar.set_label(f1_col)
+    merged = data.merge(baseline, on="config_key", how="left")
+    merged[f"{recall_col}_gain"] = merged[recall_col] - merged[f"{recall_col}_baseline"]
+    merged[f"{ndcg_col}_gain"] = merged[ndcg_col] - merged[f"{ndcg_col}_baseline"]
 
-    plt.xlabel(recall_col)
-    plt.ylabel(precision_col)
-    title = f"Precision-Recall-Tradeoff (Punktgröße = {size_metric})"
-    if len(df) > len(to_label):
-        title += f"\n(nur Top {len(to_label)} von {len(df)} beschriftet)"
-    plt.title(title, pad=14)
-    plt.subplots_adjust(top=0.82)
+    stage_data = merged[merged["pp_stage"].between(1, 5)].copy()
+    if stage_data.empty:
+        raise ValueError("No preprocessing stages 1..5 available for preprocessing gain plot")
 
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
+    grouped = stage_data.groupby(["base_model", "pp_stage"], observed=True)[
+        [f"{recall_col}_gain", f"{ndcg_col}_gain"]
+    ].mean()
 
-    print(f"[OK] Saved precision/recall scatter to {save_path}")
+    labels = {
+        "bm25": "BM25",
+        "dense": "Dense",
+        "rrf": "RRF",
+        "alpha": "Alpha",
+        "xgb": "XGB",
+    }
+    colors = {
+        "bm25": "#4c78a8",
+        "dense": "#f58518",
+        "rrf": "#54a24b",
+        "alpha": "#e45756",
+        "xgb": "#72b7b2",
+    }
 
-
-# =====================================================
-# METRIK-VERTEILUNG (BOXPLOT)
-# =====================================================
-def plot_metric_distribution(
-    df,
-    save_path="results/plots/metric_distribution.png",
-    k=10
-):
-    """Boxplot der Verteilung aller Metriken über alle Modellkonfigurationen.
-    Zeigt Streuung/Ausreißer, ergänzend zu den einzelnen Balkendiagrammen."""
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    metrics = build_metrics(k)
-
-    melted = df[["model"] + metrics].melt(
-        id_vars="model",
-        var_name="metric",
-        value_name="score"
-    )
-
-    plt.figure(figsize=(10, 6))
-
-    sns.boxplot(
-        data=melted,
-        x="metric",
-        y="score",
-        palette="Set2"
-    )
-
-    sns.stripplot(
-        data=melted,
-        x="metric",
-        y="score",
-        color="black",
-        alpha=0.4,
-        size=3
-    )
-
-    plt.title("Verteilung der Metriken über alle Modellkonfigurationen")
-    plt.ylabel("Score")
-    plt.xlabel("")
-
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved metric distribution boxplot to {save_path}")
-
-
-# =====================================================
-# KUMULATIVER ABLATIONS-PLOT (BASE -> +QE -> +KG -> +QE+KG)
-# =====================================================
-def plot_ablation_stacked(
-    df,
-    metric="nDCG@10",
-    save_path=None
-):
-    """Zeigt für jedes Basismodell den schrittweisen Zugewinn durch QE und KG
-    als gestapeltes Balkendiagramm (Base -> +QE -> +KG -> +QE+KG), sofern alle
-    vier Varianten in df vorhanden sind."""
-
-    if save_path is None:
-        save_path = (
-            f"results/plots/ablation_stacked_{metric.replace('@', '_')}.png"
-        )
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    def parse(model):
-        return {
-            "base": (
-                strip_pp_suffix(model)  # s.o.: "+pp_<stage>" statt "+pp"
-                .replace("+kg", "")
-                .replace("+qe", "")
-                .replace("+ce", "")
-            ),
-            "kg": "+kg" in model,
-            "qe": "+qe" in model,
-        }
-
-    tmp = df.copy()
-    parsed = tmp["model"].apply(parse).apply(pd.Series)
-    # gleicher Fix wie in plot_delta_effects: vorhandene kg/qe/base-Spalten
-    # vor dem concat entfernen, sonst "cannot reindex on an axis with
-    # duplicate labels"
-    tmp = tmp.drop(columns=[c for c in parsed.columns if c in tmp.columns])
-    tmp = pd.concat([tmp, parsed], axis=1)
-
-    bases = sorted(tmp["base"].unique())
-
-    rows = []
-    for base in bases:
-        subset = tmp[tmp["base"] == base]
-
-        def lookup(kg, qe):
-            match = subset[(subset["kg"] == kg) & (subset["qe"] == qe)]
-            return match[metric].mean() if len(match) else np.nan
-
-        base_score = lookup(False, False)
-        qe_score = lookup(False, True)
-        kg_score = lookup(True, False)
-        both_score = lookup(True, True)
-
-        if np.isnan(base_score):
-            continue
-
-        rows.append({
-            "base": base,
-            "Base": base_score,
-            "+QE gain": (qe_score - base_score) if not np.isnan(qe_score) else 0,
-            "+KG gain": (kg_score - base_score) if not np.isnan(kg_score) else 0,
-            "+QE+KG gain": (
-                (both_score - base_score)
-                - ((qe_score - base_score) if not np.isnan(qe_score) else 0)
-                - ((kg_score - base_score) if not np.isnan(kg_score) else 0)
-            ) if not np.isnan(both_score) else 0,
-        })
-
-    if not rows:
-        print("[WARN] No base models found for ablation plot")
-        return
-
-    plot_df = pd.DataFrame(rows).set_index("base")
-
-    plt.figure(figsize=(12, 6))
-
-    bottom = np.zeros(len(plot_df))
-
-    for col in ["Base", "+QE gain", "+KG gain", "+QE+KG gain"]:
-        plt.bar(
-            plot_df.index,
-            plot_df[col],
-            bottom=bottom,
-            label=col
-        )
-        bottom += plot_df[col].values
-
-    plt.xticks(rotation=45, ha="right")
-    plt.ylabel(metric)
-    plt.title(f"Kumulativer Komponenten-Zugewinn ({metric})")
-    plt.legend()
-
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved stacked ablation plot to {save_path}")
-
-# =====================================================
-# PREPROCESSING (PP) GAIN — jetzt stufenweise statt An/Aus
-# =====================================================
-def plot_preprocessing_gain(df, metric="nDCG@10", save_path=None):
-    """Zeigt den Verlauf der Metrik über die Preprocessing-Stufen
-    (Baseline -> +Rechtschreibkorrektur -> ... -> vollständige Pipeline),
-    gemittelt über alle qe/kg/ce-Kombinationen, als eine Linie pro
-    Basis-Retriever (bm25/dense/rrf/alpha/xgb).
-
-    Vorher zeigte diese Funktion nur ein einzelnes pp=True/False-Delta
-    und konnte damit nicht darstellen, welcher der fünf Preprocessing-
-    Schritte wie viel beiträgt. Erwartet dafür die Spalten "pp_stage"
-    (int) und "pp_stage_label" (str) aus dem neuen run_pipeline_grid.py.
-
-    Fällt auf das alte pp=True/False-Delta-Balkendiagramm zurück, falls
-    eine ältere grid_summary.csv (nur boolesche "pp"-Spalte) übergeben
-    wird.
-    """
-
-    if save_path is None:
-        save_path = f"results/plots/pp_gain_{metric.replace('@', '_')}.png"
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    if "pp_stage_label" in df.columns:
-        tmp = df.copy()
-        tmp["_base_no_pp"] = tmp["model"].apply(strip_pp_suffix)
-
-        # Über alle qe/kg/ce-Kombinationen mitteln, damit maximal eine
-        # Linie pro Basis-Retriever übrig bleibt (sonst 5 Retriever x bis
-        # zu 8 Modifier-Kombinationen = bis zu 40 Linien).
-        grouped = (
-            tmp.groupby(["_base_no_pp", "pp_stage_label"])[metric]
-            .mean()
-            .reset_index()
-        )
-
-        stage_order = [
-            s for s in PP_STAGE_ORDER
-            if s in grouped["pp_stage_label"].unique()
-        ]
-
-        if not stage_order:
-            print(
-                "[WARN] Keine bekannten pp_stage_label-Werte gefunden, "
-                "skipping preprocessing gain plot"
-            )
-            return
-
-        plt.figure(figsize=(10, 6))
-
-        for base, sub in grouped.groupby("_base_no_pp"):
-            sub = sub.set_index("pp_stage_label").reindex(stage_order)
-            plt.plot(
-                stage_order,
-                sub[metric].values,
-                marker="o",
-                label=base,
-            )
-
-        plt.xticks(rotation=30, ha="right")
-        plt.ylabel(metric)
-        plt.xlabel("Preprocessing-Stufe (kumulativ)")
-        plt.title(f"Preprocessing-Zugewinn nach Stufe ({metric})")
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(save_path, dpi=300, bbox_inches="tight")
-        plt.close()
-
-        print(f"[OK] Saved preprocessing gain plot to {save_path}")
-        return
-
-    # =========================
-    # Fallback: altes boolesches pp-Format
-    # =========================
-    if "pp" not in df.columns:
-        print(
-            "[WARN] Weder 'pp_stage_label' noch 'pp'-Spalte gefunden, "
-            "skipping preprocessing gain plot"
-        )
-        return
-
-    df = df.copy()
-    other_flags = [c for c in ["qe", "kg", "ce"] if c in df.columns]
-
-    df["_base_no_pp"] = df["model"].apply(strip_pp_suffix)
-    group_cols = ["_base_no_pp"] + other_flags
-
-    pp_true = df[df["pp"] == True].set_index(group_cols)[metric]
-    pp_false = df[df["pp"] == False].set_index(group_cols)[metric]
-
-    common = pp_true.index.intersection(pp_false.index)
-
-    if len(common) == 0:
-        print(f"[WARN] No matching pp/no-pp pairs found for {metric}")
-        return
-
-    delta = pp_true.loc[common] - pp_false.loc[common]
-    labels = [
-        "+".join(str(v) for v in idx) if isinstance(idx, tuple) else str(idx)
-        for idx in common
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), sharex=True)
+    metric_specs = [
+        (axes[0], recall_col, f"Δ{recall_col}"),
+        (axes[1], ndcg_col, f"Δ{ndcg_col}"),
     ]
 
-    x = np.arange(len(common))
-    colors = ["#2ca02c" if v >= 0 else "#d62728" for v in delta.values]
+    x_values = np.arange(1, 6)
+    x_labels = [PP_STAGE_PLOT_LABELS[stage] for stage in x_values]
 
-    plt.figure(figsize=(12, 6))
-    plt.bar(x, delta.values, color=colors)
-    plt.axhline(0, color="black", linewidth=1)
-    plt.xticks(x, labels, rotation=45, ha="right")
-    plt.ylabel(f"Δ {metric}")
-    plt.title(f"Preprocessing-Zugewinn ({metric})")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
+    for ax, metric_col, y_label in metric_specs:
+        for base_model in model_order:
+            if base_model not in grouped.index.get_level_values(0):
+                continue
+            series = grouped.xs(base_model, level=0)[f"{metric_col}_gain"]
+            series = series.reindex(x_values)
+            ax.plot(
+                x_values,
+                series.values,
+                marker="o",
+                linewidth=2,
+                color=colors.get(base_model),
+                label=labels.get(base_model, base_model.upper()),
+            )
+
+        ax.axhline(0, color="#2f2f2f", linewidth=1, linestyle="--", alpha=0.6)
+        ax.set_xticks(x_values)
+        ax.set_xticklabels(x_labels, rotation=20, ha="right")
+        ax.set_ylabel(y_label)
+        ax.set_title(metric_col)
+        ax.grid(True, axis="y", alpha=0.25)
+
+    axes[0].legend(loc="best", frameon=True)
+    fig.suptitle("Vorverarbeitung vs. Baseline", y=1.02)
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
     print(f"[OK] Saved preprocessing gain plot to {save_path}")
 
 
-# =====================================================
-# PER-QUERY WIN/LOSS-VERTEILUNG
-# =====================================================
-def plot_win_loss_distribution(
-    baseline_per_query,
-    model_per_query,
-    metric="nDCG@10",
-    baseline_name="Baseline",
-    model_name="Best Model",
-    save_path="results/plots/win_loss_distribution.png",
+def _bootstrap_p_value(samples, reference=0.0):
+    """Compute a simple two-sided bootstrap p-value against a reference."""
+    samples = np.asarray(samples, dtype=float)
+    if samples.size == 0:
+        raise ValueError("Bootstrap samples must not be empty")
+
+    centered = samples - reference
+    p_low = np.mean(centered <= 0)
+    p_high = np.mean(centered >= 0)
+    return float(min(1.0, 2.0 * min(p_low, p_high)))
+
+
+def plot_bootstrap_distribution(
+    bootstrap_samples,
+    save_path="results/plots/bootstrap_distribution.png",
+    title="Bootstrap-Verteilung",
+    metric_label="ΔScore",
+    p_value=None,
+    reference=0.0,
 ):
-    """Histogramm der Per-Query-Differenzen (model - baseline). Zeigt, auf
-    wie vielen Queries die Pipeline tatsächlich gewinnt/verliert, statt nur
-    den gemittelten Score zu vergleichen -- ein Modell kann im Mittel besser
-    sein und trotzdem auf vielen Einzelqueries schlechter."""
+    """Render a boxplot for a bootstrap distribution and annotate its p-value.
+
+    The function is intended for a single bootstrap distribution, typically a
+    distribution of score deltas against a baseline. If no p-value is passed,
+    a simple two-sided bootstrap p-value against ``reference`` is computed.
+    """
 
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
-    common_qids = sorted(set(baseline_per_query) & set(model_per_query))
+    samples = np.asarray(list(bootstrap_samples), dtype=float)
+    if samples.size == 0:
+        raise ValueError("Bootstrap samples must not be empty")
 
-    if not common_qids:
-        print("[WARN] No common query IDs between baseline and model per-query results")
-        return
+    if p_value is None:
+        p_value = _bootstrap_p_value(samples, reference=reference)
 
-    diffs = np.sort(np.array([
-        model_per_query[qid][metric] - baseline_per_query[qid][metric]
-        for qid in common_qids
-    ]))
-
-    wins = int((diffs > 0).sum())
-    losses = int((diffs < 0).sum())
-    ties = int((diffs == 0).sum())
-
-    colors = ["#d62728" if d < 0 else ("#7f7f7f" if d == 0 else "#2ca02c") for d in diffs]
-
-    plt.figure(figsize=(10, 6))
-    plt.bar(range(len(diffs)), diffs, color=colors)
-    plt.axhline(0, color="black", linewidth=1)
-    plt.xlabel("Queries (sortiert nach Δ)")
-    plt.ylabel(f"Δ {metric} ({model_name} − {baseline_name})")
-    plt.title(
-        f"Per-Query Win/Loss: {model_name} vs. {baseline_name}\n"
-        f"(Wins: {wins}, Losses: {losses}, Ties: {ties}, n={len(diffs)})"
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    sns.boxplot(
+        y=samples,
+        ax=ax,
+        color="#4c78a8",
+        width=0.35,
+        showfliers=False,
     )
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved win/loss distribution plot to {save_path}")
-
-
-# =====================================================
-# STATISTISCHE SIGNIFIKANZ (BOOTSTRAP)
-# =====================================================
-def plot_significance(
-    baseline_per_query,
-    model_per_query,
-    metric="nDCG@10",
-    baseline_name="Baseline",
-    model_name="Best Model",
-    n_bootstrap=10000,
-    seed=42,
-    save_path="results/plots/significance.png",
-):
-    """Bootstrap-Konfidenzintervall für die mittlere Per-Query-Differenz
-    (model - baseline), plus paired t-test p-Wert falls scipy verfügbar.
-    Beantwortet 'ist der Unterschied signifikant oder Rauschen?' -- die
-    Mittelwerte allein zeigen das nicht."""
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    common_qids = sorted(set(baseline_per_query) & set(model_per_query))
-
-    if not common_qids:
-        print("[WARN] No common query IDs between baseline and model per-query results")
-        return
-
-    diffs = np.array([
-        model_per_query[qid][metric] - baseline_per_query[qid][metric]
-        for qid in common_qids
-    ])
-
-    rng = np.random.default_rng(seed)
-    n = len(diffs)
-    boot_means = np.array([
-        rng.choice(diffs, size=n, replace=True).mean()
-        for _ in range(n_bootstrap)
-    ])
-
-    ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
-    mean_diff = diffs.mean()
-
-    p_value = None
-    try:
-        from scipy import stats as scipy_stats
-        _, p_value = scipy_stats.ttest_rel(
-            [model_per_query[qid][metric] for qid in common_qids],
-            [baseline_per_query[qid][metric] for qid in common_qids],
-        )
-    except ImportError:
-        pass
-
-    title = (
-        f"Bootstrap-Verteilung der mittleren Δ{metric}\n"
-        f"({model_name} vs. {baseline_name}, n_bootstrap={n_bootstrap})"
+    sns.stripplot(
+        y=samples,
+        ax=ax,
+        color="#2f2f2f",
+        alpha=0.25,
+        size=3,
+        jitter=0.12,
     )
-    if p_value is not None:
-        title += f"\npaired t-test p = {p_value:.4g}"
+    ax.axhline(reference, color="#2f2f2f", linewidth=1, linestyle="--", alpha=0.7)
+    ax.set_xticks([])
+    ax.set_ylabel(metric_label)
+    ax.set_title(title)
 
-    plt.figure(figsize=(9, 6))
-    plt.hist(boot_means, bins=50, color="#1f77b4", alpha=0.8)
-    plt.axvline(mean_diff, color="black", linewidth=2, label=f"Mittelwert Δ = {mean_diff:.4f}")
-    plt.axvline(ci_low, color="red", linestyle="--", linewidth=1.5, label=f"95%-CI [{ci_low:.4f}, {ci_high:.4f}]")
-    plt.axvline(ci_high, color="red", linestyle="--", linewidth=1.5)
-    plt.axvline(0, color="gray", linewidth=1)
-
-    plt.title(title)
-    plt.xlabel(f"Mittlere Δ{metric}")
-    plt.ylabel("Häufigkeit (Bootstrap-Resamples)")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved significance plot to {save_path}")
-
-
-# =====================================================
-# PARETO-PLOT (KOMPLEXITÄT VS. SCORE)
-# =====================================================
-def plot_pareto_complexity(
-    df,
-    metric="nDCG@10",
-    component_cols=None,
-    save_path="results/plots/pareto_complexity.png",
-):
-    """Anzahl aktiver Komponenten vs. Score, mit markierter Pareto-Front
-    der nicht-dominierten Konfigurationen -- nützlich für die Diskussion,
-    ab welchem Punkt zusätzliche Komplexität sich nicht mehr lohnt.
-
-    Preprocessing zählt jetzt nicht mehr als einzelnes 0/1-Flag, sondern
-    als "pp_stage" (0-5 aktive Preprocessing-Schritte), sofern die Spalte
-    vorhanden ist -- die Komplexitätsachse spiegelt damit die tatsächliche
-    Anzahl aktiver Komponenten wider statt nur "Preprocessing an/aus".
-    Fällt auf die alte boolesche "pp"-Spalte zurück, falls "pp_stage"
-    fehlt (ältere grid_summary.csv)."""
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    plot_df = df.copy()
-
-    if component_cols is None:
-        modifier_cols = [c for c in ["qe", "kg", "ce"] if c in df.columns]
-
-        if "pp_stage" in df.columns:
-            if not modifier_cols:
-                print("[WARN] No component flag columns found, skipping pareto plot")
-                return
-            plot_df["n_components"] = plot_df[modifier_cols].sum(axis=1) + plot_df["pp_stage"]
-            component_cols = modifier_cols + ["pp_stage"]
-        else:
-            component_cols = [c for c in ["pp", "qe", "kg", "ce"] if c in df.columns]
-            if not component_cols:
-                print("[WARN] No component flag columns found, skipping pareto plot")
-                return
-            plot_df["n_components"] = plot_df[component_cols].sum(axis=1)
-    else:
-        plot_df["n_components"] = plot_df[component_cols].sum(axis=1)
-
-    # Nur der beste Score pro Komplexitätsstufe zählt für die Front
-    best_per_n = (
-        plot_df.sort_values(metric, ascending=False)
-        .groupby("n_components", as_index=False)
-        .first()
+    y_min, y_max = ax.get_ylim()
+    y_pad = (y_max - y_min) * 0.06 if y_max > y_min else 0.1
+    ax.text(
+        0,
+        y_max - y_pad,
+        f"p = {p_value:.3g}",
+        ha="center",
+        va="top",
+        fontsize=11,
+        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "#2f2f2f"},
     )
 
-    front_rows = []
-    best_so_far = -np.inf
-    for _, row in best_per_n.sort_values("n_components").iterrows():
-        if row[metric] > best_so_far:
-            front_rows.append(row)
-            best_so_far = row[metric]
-    front_df = pd.DataFrame(front_rows)
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
-    plt.figure(figsize=(9, 7))
-    plt.scatter(
-        plot_df["n_components"], plot_df[metric],
-        color="#7f7f7f", alpha=0.5, label="Alle Konfigurationen"
-    )
-    plt.plot(
-        front_df["n_components"], front_df[metric],
-        color="#d62728", marker="o", linewidth=2, label="Pareto-Front"
-    )
-
-    for _, row in front_df.iterrows():
-        plt.annotate(
-            row["model"],
-            (row["n_components"], row[metric]),
-            fontsize=7, xytext=(4, 4), textcoords="offset points"
-        )
-
-    plt.xlabel(f"Anzahl aktiver Komponenten ({'/'.join(component_cols)})")
-    plt.ylabel(metric)
-    plt.title(f"Komplexität vs. {metric}: Pareto-Front")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"[OK] Saved pareto complexity plot to {save_path}")
-
-# =====================================================
-# ALLE PLOTS AUF EINMAL ERZEUGEN
-# =====================================================
-def generate_all_plots(df, output_dir="results/plots", k=10):
-    """Erzeugt alle verfügbaren Plots in einem Rutsch. `df` muss mindestens
-    die Spalten `model` + build_metrics(k) enthalten; für die
-    komponentenbezogenen Plots (`plot_component_importance`,
-    `plot_delta_effects`, `plot_ablation_stacked`) werden zusätzlich
-    boolesche Spalten `qe`, `kg`, `ce` bzw. Modellnamen mit
-    `+qe`/`+kg`-Suffixen erwartet."""
-
-    os.makedirs(output_dir, exist_ok=True)
-
-    metrics = build_metrics(k)
-
-    plot_metrics(df, save_path=f"{output_dir}/results_grouped.png", k=k)
-    plot_heatmap(df, save_path=f"{output_dir}/results_heatmap.png", k=k)
-    plot_radar(df, save_path=f"{output_dir}/results_radar.png", k=k)
-    plot_top_n_ranking(
-        df,
-        metric=f"nDCG@{k}",
-        save_path=f"{output_dir}/top10_nDCG_{k}.png",
-    )
-    plot_metric_correlation(df, save_path=f"{output_dir}/metric_correlation.png", k=k)
-    plot_precision_recall_scatter(df, save_path=f"{output_dir}/precision_recall_scatter.png", k=k)
-    plot_metric_distribution(df, save_path=f"{output_dir}/metric_distribution.png", k=k)
-
-    for metric in metrics:
-        plot_delta_effects(df, metric=metric, save_path=f"{output_dir}/delta_{metric.replace('@', '_')}.png")
-        plot_ablation_stacked(df, metric=metric, save_path=f"{output_dir}/ablation_stacked_{metric.replace('@', '_')}.png")
-
-    if "pp_stage_label" in df.columns or "pp" in df.columns:
-        plot_preprocessing_gain(df, metric=f"nDCG@{k}", save_path=f"{output_dir}/pp_gain_nDCG_{k}.png")
-
-    if all(c in df.columns for c in ["qe", "kg", "ce"]):
-        plot_component_importance(df, save_path=f"{output_dir}/component_importance.png", k=k)
-
-    print(f"[OK] All plots generated in {output_dir}")
-
+    print(f"[OK] Saved bootstrap distribution plot to {save_path}")
 
 def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
     """Create the single cleaned-up comparison plot requested for the grid results."""
@@ -1270,6 +528,13 @@ def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
         save_path=str(output_path / f"base_model_comparison_k{k}.png"),
         k=k,
         metric=ndcg_col,
+        model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
+    )
+
+    plot_preprocessing_gain(
+        df,
+        save_path=str(output_path / f"preprocessing_gain_k{k}.png"),
+        k=k,
         model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
     )
 

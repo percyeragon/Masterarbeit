@@ -52,24 +52,6 @@ from src.rerank.ltr_dataset import LTRDatasetBuilder
 from src.rerank.xgb_fusion import XGBFusionModel
 
 from src.evaluation.evaluators import evaluate_model
-from src.evaluation.plots import (
-    plot_metrics,
-    plot_delta_effects,
-    plot_heatmap,
-    plot_radar,
-    plot_component_importance,
-    plot_top_n_ranking,
-    plot_metric_correlation,
-    plot_precision_recall_scatter,
-    plot_metric_distribution,
-    plot_ablation_stacked,
-    plot_preprocessing_gain,
-    plot_win_loss_distribution,
-    plot_significance,
-    plot_pareto_complexity,
-)
-
-
 ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
 
 # =====================================================
@@ -242,16 +224,41 @@ def build_staged_query_sets(steps: List[Tuple[str, Callable]], queries: dict) ->
 # PER-QUERY NORMALISIERUNG
 # =====================================================
 
-def normalize_per_query(per_query, k):
+def normalize_per_query(per_query, k, corpus=None, qrels=None, top_n=5):
     rename = metric_labels(k)
-    return {
-        item["query_id"]: {
+    normalized = {}
+
+    for item in per_query:
+        entry = {
             rename.get(key, key): value
             for key, value in item.items()
-            if key != "query_id"
+            if key not in {"query_id", "top_hits"}
         }
-        for item in per_query
-    }
+
+        if "query_text" in item:
+            entry["query_text"] = item["query_text"]
+        if "original_query_text" in item:
+            entry["original_query_text"] = item["original_query_text"]
+
+        if item.get("top_hits"):
+            hits = []
+            for hit in item["top_hits"][:top_n]:
+                doc_id = hit["doc_id"]
+                doc = corpus.get(doc_id, {}) if corpus else {}
+                hits.append(
+                    {
+                        "rank": hit["rank"],
+                        "doc_id": doc_id,
+                        "score": hit["score"],
+                        "title": doc.get("title", ""),
+                        "relevant": bool(qrels and qrels.get(item["query_id"], {}).get(doc_id, 0) > 0),
+                    }
+                )
+            entry["top_hits"] = hits
+
+        normalized[item["query_id"]] = entry
+
+    return normalized
 
 
 # =====================================================
@@ -506,10 +513,18 @@ def main():
                 pipeline.search,
                 active_queries,
                 qrels_test,
-                k=k
+                k=k,
+                collect_rankings=True,
+                ranking_top_n=5,
             )
 
-            per_query_normalized = normalize_per_query(per_query, k)
+            per_query_normalized = normalize_per_query(
+                per_query,
+                k,
+                corpus=corpus,
+                qrels=qrels_test,
+                top_n=5,
+            )
 
             # evaluate_model() liefert metrics bereits mit den fertigen,
             # k-abhängigen Spaltennamen (z.B. "Precision@10"), NICHT mit

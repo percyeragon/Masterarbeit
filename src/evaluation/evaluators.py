@@ -9,7 +9,7 @@ from src.evaluation.metrics import (
 )
 
 
-def evaluate_model(model_fn, queries, qrels, k=10):
+def evaluate_model(model_fn, queries, qrels, k=10, collect_rankings=False, ranking_top_n=5):
 
     recall_scores = []
     precision_scores = []
@@ -25,13 +25,21 @@ def evaluate_model(model_fn, queries, qrels, k=10):
 
         relevant = set(qrels.get(qid, {}).keys())
 
-        results = model_fn(query_text, k)
+        if collect_rankings:
+            results = model_fn(query_text, k, return_scores=True)
+        else:
+            results = model_fn(query_text, k)
 
-        r = recall_at_k(results, relevant, k)
-        p = precision_at_k(results, relevant, k)
-        f1 = f1_at_k(results, relevant, k)
-        m = mrr_at_k(results, relevant, k)
-        n = ndcg_at_k(results, relevant, k)
+        if results and isinstance(results[0], tuple):
+            retrieved = [doc_id for doc_id, _ in results]
+        else:
+            retrieved = results
+
+        r = recall_at_k(retrieved, relevant, k)
+        p = precision_at_k(retrieved, relevant, k)
+        f1 = f1_at_k(retrieved, relevant, k)
+        m = mrr_at_k(retrieved, relevant, k)
+        n = ndcg_at_k(retrieved, relevant, k)
 
         recall_scores.append(r)
         precision_scores.append(p)
@@ -39,14 +47,28 @@ def evaluate_model(model_fn, queries, qrels, k=10):
         mrr_scores.append(m)
         ndcg_scores.append(n)
 
-        per_query.append({
+        row = {
             "query_id": qid,
+            "query_text": q.get("text", ""),
+            "original_query_text": q.get("_original_text", q.get("text", "")),
             "precision": p,
             "recall": r,
             "f1": f1,
             "mrr": m,
             "ndcg": n
-        })
+        }
+
+        if collect_rankings:
+            row["top_hits"] = [
+                {
+                    "rank": rank + 1,
+                    "doc_id": doc_id,
+                    "score": float(score),
+                }
+                for rank, (doc_id, score) in enumerate(results[:ranking_top_n])
+            ]
+
+        per_query.append(row)
 
     return {
         f"Precision@{k}": sum(precision_scores) / len(precision_scores),
