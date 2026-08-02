@@ -235,7 +235,9 @@ SHORT_TECH_TERMS = {
     "golang", "rust", "scala", "hana", "ssis", "ssas",
 }
 
-# Domain-spezifische Keywords für bessere Job-Kategorisierung.
+# =====================================================
+# DOMAIN-KEYWORDS (Freitext-Matching für Queries + Fallback für Jobs)
+# =====================================================
 # BUGFIX (3): der frühere "ausbildung"-Bucket ({"ausbildung", "auszubild",
 # "duales studium", "studium", "praktikum", "student"}) wurde HIER entfernt.
 # Er wurde bisher wie eine Fachdomäne behandelt, ist aber eine
@@ -252,24 +254,133 @@ SHORT_TECH_TERMS = {
 #      (Gesundheit/Rettungsdienst, Justiz/Sicherheit, Pädagogik/Erziehung)
 #      hatten überhaupt keine Domäne -- Jobs UND Queries aus diesen
 #      Bereichen wurden dadurch nie einander zugeordnet.
+#
+# BUGFIX (5): analyze_domain_coverage.py hat systematisch geprüft, welche
+# fachrichtung-/aufgabenbereich-Werte im Corpus häufig sind, aber von keiner
+# Domäne erkannt werden (47,8 % aller Docs betroffen bei aufgabenbereich!).
+# Zwei Korrekturen:
+#   a) "gesundheits" (mit s) matchte den häufigsten aufgabenbereich-Wert
+#      "gesundheit, sport, soziales" NIE, weil dort kein "s" am Wortende
+#      steht -- reiner Stemming-Fehler, zu "gesundheit" (ohne s) korrigiert.
+#   b) Elf neue Domänen für bisher komplett unabgedeckte Kernbereiche
+#      ergänzt (Bau, Bildung/Wissenschaft, Naturwissenschaften, Verkehr/
+#      Logistik, Kunst/Kultur, Landwirtschaft, Presse, Kirche, Energie,
+#      Sprachen, Außenpolitik, Feuerwehr, Finanzen, Vermessung,
+#      Metalltechnik, Archiv).
+#      WICHTIG: für Jobs ist das strukturierte aufgabenbereich-Feld die
+#      präzisere Quelle -- siehe AUFGABENBEREICH_TO_DOMAIN weiter unten,
+#      das per Exact-Match statt Keyword-Rateratei arbeitet. Die Marker
+#      hier bleiben trotzdem nötig, weil (a) Queries keinen strukturierten
+#      aufgabenbereich haben und (b) manche Jobs kein aufgabenbereich-Feld
+#      gesetzt haben.
+#
+# BUGFIX (6): manuelle qrel-eval-Stichprobe zeigte, dass "koch" im
+# "handwerk"-Bucket lag, zusammen mit "mechatroniker"/"bauer" -- fachlich
+# aber völlig unabhängige Bereiche (Gastronomie vs. Metall-/Bautechnik).
+# Eine Koch/Gastronomie-Query matchte dadurch JEDEN Handwerksjob (Azubi
+# Mechatroniker, Leitungsbauer, Sanitär-Heizung-Klima) als "Domäne
+# geteilt", obwohl inhaltlich keinerlei Übereinstimmung besteht. "koch"
+# raus aus handwerk, eigene "gastronomie"-Domäne mit spezifischeren
+# Markern.
+#
+# BUGFIX (8b): erneute qrel-eval-Stichprobe (nach BUGFIX 7) zeigte, dass
+# der bloße String "design" als Marker zu generisch ist -- er matcht sowohl
+# Grafik-/Kommunikationsdesign (Query q003: Grafikdesignerin) als auch
+# völlig fachfremde Verwendungen wie "Template-Design" in einem Physik-
+# Doktorandenprogramm ("Template-Design Organic Elektronics"). Das erzeugte
+# einen shared_domains-Treffer zwischen einer Design-Query und einer
+# naturwissenschaftlichen Forschungsstelle, rein weil beide zufällig das
+# Wort "design" enthalten. "design" (bare) entfernt, nur noch spezifische
+# Komposita/Begriffe, die eindeutig Grafik-/Kommunikationsdesign meinen.
 DOMAIN_KEYWORDS = {
     "frontend": {"frontend", "ui", "ux", "javascript", "react", "angular", "vue", "typescript", "webentwick"},
     "backend": {"backend", "api", "database", "microservice", "node", "python", "fullstack",
-                "entwickler", "programmierer", "softwareentwickler"},
+                "entwickler", "programmierer", "softwareentwickler", "informatik", "telekommunikation"},
     "devops": {"devops", "kubernetes", "docker", "ci", "cd", "jenkins", "infrastructure", "cloud"},
     "it_admin": {"systemadministr", "it-admin", "it dienst", "it-dienst", "netzwerk", "sicherheit", "firewall"},
-    "design": {"designer", "design", "grafik", "kommunikations", "art director", "visuell", "branding"},
-    "admin": {"sachbearbeiter", "verwaltung", "administration", "behörde"},
+    # BUGFIX (8b): "design" (bare) entfernt -- zu generisch, matchte auch
+    # technisch/wissenschaftliche Verwendungen ("Template-Design").
+    "design": {"designer", "grafikdesign", "kommunikationsdesign", "grafik",
+               "kommunikations", "art director", "visuell", "branding",
+               "mediengestalter"},
+    "admin": {"sachbearbeiter", "verwaltung", "administration", "behörde", "personal"},
     "project": {"projekt", "projektmanagement", "koordination", "organisator", "organisierend", "prozess", "prozessorient", "softskills"},
-    "handwerk": {"handwerk", "handwerker", "meister", "mechatroniker", "koch", "gärtner", "bauer"},
+    # BUGFIX (6): "koch" entfernt (jetzt eigene "gastronomie"-Domäne)
+    "handwerk": {"handwerk", "handwerker", "meister", "mechatroniker", "gärtner", "bauer"},
+    "gastronomie": {"koch", "köchin", "gastronomie", "küche", "hotellerie", "catering"},
     # BUGFIX (4b): neue Domänen für bisher unabgedeckte Kernbereiche
     "gesundheit_pflege": {"pflege", "sanitäter", "rettungsdienst", "krankenpfleger",
-                          "notfallsanitäter", "gesundheits", "medizinisch"},
+                          "notfallsanitäter", "gesundheit", "medizinisch", "humanmedizin"},
     "justiz_sicherheit": {"justizvollzug", "vollzugsdienst", "gefangene", "polizeidienst",
-                          "justizvollzugsdienst"},
+                          "justizvollzugsdienst", "justiz"},
     "paedagogik": {"erzieher", "kindheitspädagog", "kita", "kindertagesstätte",
                    "sozialpädagog", "heilerziehung", "erziehung"},
+    # BUGFIX (5b): neue Domänen aus der aufgabenbereich-Coverage-Analyse
+    "bau": {"bauingenieur", "architektur", "hochbau", "tiefbau", "bauwesen", "bautechnisch"},
+    "bildung_wissenschaft": {"bildung", "wissenschaft", "lehramt", "hochschule", "professur",
+                             "schule", "sonderpädagogik"},
+    "naturwissenschaften": {"naturwissenschaft", "chemie", "biologie", "physik", "labor"},
+    "verkehr_logistik": {"verkehr", "transport", "logistik"},
+    "kunst_kultur": {"kunst", "kultur", "museum", "theater"},
+    "landwirtschaft": {"landwirtschaft", "tierzucht", "agrar", "forstdienst", "veterinär"},
+    "presse_oeffentlichkeitsarbeit": {"presse", "öffentlichkeitsarbeit"},
+    "kirche": {"kirchlich", "pfarr", "diakonie", "kirchengemeinde"},
+    "energie": {"energieversorgung", "energietechnik"},
+    "sprachen_uebersetzung": {"übersetz", "dolmetsch", "sprachendienst"},
+    "aussenpolitik": {"auswärtig", "außenpolitik", "diplomat"},
+    "feuerwehr": {"feuerwehr", "brandmeister", "brandschutz", "feuerwehrtechnisch"},
+    "finanzen": {"finanzen", "haushalt", "steuer", "buchhaltung", "controlling"},
+    "vermessung": {"vermessung", "geodäsie", "kataster"},
+    "metalltechnik": {"metalltechnik", "schlosser", "schweiß"},
+    "archiv": {"archivar"},
 }
+
+# =====================================================
+# AUFGABENBEREICH -> DOMAIN (Exact-Match, nur für Jobs)
+# =====================================================
+# BUGFIX (5c): aufgabenbereich ist ein kontrolliertes Vokabular mit nur 22
+# distinkten Werten (siehe analyze_domain_coverage.py), aber betraf 47,8 %
+# aller Docs mit fehlender Domain-Zuordnung. Für Jobs ist ein Exact-Match
+# gegen dieses Feld robuster als Keyword-Raten im Freitext -- kein Risiko
+# von False-Positives durch generische Wortteile. Wird als ZUSÄTZLICHE
+# Domain-Quelle behandelt (Union mit detect_domains(), siehe unten), nicht
+# als Ersatz, da manche fachliche Unterscheidungen (z.B. frontend vs.
+# backend innerhalb von "it und telekommunikation") aufgabenbereich allein
+# nicht auflösen kann.
+#
+# "technischer dienst" und "allgemeine dienste"/"gehobener dienst" etc.
+# (aus der fachrichtung-Auswertung) bewusst NICHT gemappt: das sind
+# Laufbahngruppen-/Besoldungsebenen-Bezeichnungen, keine fachlichen
+# Domänen -- die lassen sich nicht sinnvoll einer Domäne zuordnen, egal
+# wie viele Keywords man ergänzt.
+AUFGABENBEREICH_TO_DOMAIN = {
+    "gesundheit, sport, soziales": "gesundheit_pflege",
+    "bau und architektur": "bau",
+    "bildung und wissenschaft": "bildung_wissenschaft",
+    "it und telekommunikation": "backend",
+    "zentrale dienste und personal": "admin",
+    "naturwissenschaften": "naturwissenschaften",
+    "verkehr, transport und logistik": "verkehr_logistik",
+    "kunst und kultur": "kunst_kultur",
+    "landwirtschaft und tierzucht": "landwirtschaft",
+    "justiz": "justiz_sicherheit",
+    "presse-/ öffentlichkeitsarbeit": "presse_oeffentlichkeitsarbeit",
+    "kirchen": "kirche",
+    "energieversorgung": "energie",
+    "sprachendienst, übersetzung": "sprachen_uebersetzung",
+    "auswärtige angelegenheiten / außenpolitik": "aussenpolitik",
+}
+
+def domains_from_aufgabenbereich(aufgaben_list):
+    """Liefert die Domänen, die sich per Exact-Match aus den (bereits
+    kleingeschriebenen) aufgabenbereich-Werten eines Jobs ergeben."""
+    domains = set()
+    for a in (aufgaben_list or []):
+        d = AUFGABENBEREICH_TO_DOMAIN.get(a.strip().lower())
+        if d:
+            domains.add(d)
+    return domains
+
 
 # BUGFIX (3, Fortsetzung): Beschäftigungsform (Ausbildung/Praktikum/Duales
 # Studium/Student) ist keine Fachrichtung, sondern eine Anstellungsart. Wird
@@ -1272,7 +1383,15 @@ def job_keyword_weights(p):
 for p in processed:
     p["job_kw_weights"] = job_keyword_weights(p)
     p["job_kw_set"] = set(p["job_kw_weights"].keys())
-    p["domains"] = detect_domains(
+    # BUGFIX (5c): Domänen für Jobs kommen jetzt aus ZWEI Quellen -- dem
+    # präzisen Exact-Match über aufgabenbereich (structured_domains) UND
+    # dem bisherigen Keyword-Matching über Titel/Fachrichtung/Beschreibung
+    # (keyword_domains). Union, weil aufgabenbereich manche Unterscheidungen
+    # (z.B. frontend vs. backend innerhalb "it und telekommunikation")
+    # nicht auflösen kann und Jobs ohne gesetztes aufgabenbereich-Feld
+    # sonst komplett ohne Domain blieben.
+    structured_domains = domains_from_aufgabenbereich(p["aufgaben"])
+    keyword_domains = detect_domains(
         " ".join(
             [
                 p["raw_title"],
@@ -1284,6 +1403,7 @@ for p in processed:
             ]
         )
     )
+    p["domains"] = structured_domains | keyword_domains
 
 # ── IDF-Gewichtung: seltene (=inhaltstragende) Wörter zählen mehr als ────────
 # generische Wörter, die in fast jeder Stellenausschreibung vorkommen
@@ -1334,6 +1454,26 @@ def idf(term):
 WEIGHTED_OVERLAP_SCORE_2 = 15.0
 WEIGHTED_OVERLAP_SCORE_1 = 8.0
 
+# BUGFIX (7): weighted_overlap war bisher eine UNBEGRENZTE Summe über ALLE
+# geteilten Keywords. Bei langen, listenartigen "Profil"-Queries (viele
+# Job-Titel-Synonyme, ganze Lebensgeschichten mit Nebenjobs/Umzugsdatum/
+# Gehaltswunsch) erhöht jedes zusätzliche geteilte Wort die Summe weiter,
+# unabhängig davon wie schwach der einzelne Match ist. Dadurch konnten
+# lange Queries allein durch die schiere ANZAHL an Termen die Score-2-
+# Schwelle knacken, selbst wenn keiner der einzelnen Treffer besonders
+# aussagekräftig war und die Domäne nicht übereinstimmte (z.B. q003:
+# Grafikdesign-Query matchte eine Cyber-Security-Verwaltungsstelle und eine
+# Physik-Doktorandenstelle mit rel=2). Kurze, präzise Queries sind von
+# diesem Effekt kaum betroffen -- das Problem trifft strukturell gerade die
+# langen Profil-Texte, die im Benchmark ein Kern-Use-Case sind.
+#
+# Fix: weighted_overlap wird auf die TOP_N_TERMS_FOR_SCORING stärksten
+# Terme gedeckelt statt über alle geteilten Terme zu summieren. Damit kann
+# eine Query mit 25 erkannten Keywords nicht mehr allein durch Masse
+# gewinnen -- sie braucht eine Handvoll wirklich starker (seltener, hoch
+# gewichteter) Übereinstimmungen, genau wie eine kurze Query auch.
+TOP_N_TERMS_FOR_SCORING = 6
+
 
 def relevance(qinfo, p):
     """
@@ -1352,10 +1492,43 @@ def relevance(qinfo, p):
       gegen echte Koordinaten geprüft
     - BUGFIX (3): Beschäftigungsform (Ausbildung/Praktikum/...) wird gegen
       das strukturierte Feld geprüft statt als Fachdomäne behandelt
+    - BUGFIX (5): job_domains enthält jetzt auch die per Exact-Match aus
+      aufgabenbereich abgeleiteten Domänen (siehe domains_from_aufgabenbereich)
+    - BUGFIX (7): weighted_overlap ist jetzt auf die Top-N stärksten Terme
+      gedeckelt statt eine unbegrenzte Summe -- verhindert, dass lange
+      Profil-Queries allein durch Termanzahl die Schwelle knacken
+    - BUGFIX (8a): die Domänen-Mismatch-Sicherheitsleine ("Downgrade, wenn
+      Query eine Domäne hat, aber kein Job-Domain-Match") prüfte bisher
+      den ROHEN, ungedeckelten keyword_overlap. Bei langen Queries (25
+      Keywords) liegt dieser fast immer > 2, wodurch die Sicherheitsleine
+      nie griff -- unabhängig vom BUGFIX (7)-Cap auf weighted_overlap.
+      Jetzt wird derselbe TOP_N_TERMS_FOR_SCORING-Cap auch hier angewendet
+      (capped_keyword_overlap), damit lange und kurze Queries bei dieser
+      Prüfung gleich behandelt werden.
+    - BUGFIX (9): qrel-eval-Stichprobe zeigte, dass eine knappe, stichwort-
+      artige Query mit klarem Domänen-Signal und starkem Geo-Signal
+      (z.B. q039: "Ausbildung/Studium Informatik, Umkreis Plauen +10km")
+      trotz Domänen-Mismatch fachfremde Jobs (Amtsärztlicher Dienst,
+      Ärztlicher Gutachter) mit rel=2 matchte -- weil der location_bonus
+      bedingungslos NACH der Domänen-Mismatch-Abwertung addiert wurde und
+      bei kurzen Queries mit wenig Gegengewicht die Schwelle allein über
+      den Ortstreffer knacken konnte. location_bonus wird jetzt auf 0
+      gesetzt, sobald die Query eine klare Domäne hat, aber keine
+      Domänen-Übereinstimmung mit dem Job besteht -- ein reiner Ortstreffer
+      darf einen klaren fachlichen Mismatch nicht mehr überschreiben.
     """
     shared = qinfo["keywords"] & p["job_kw_set"]
     keyword_overlap = len(shared)
-    weighted_overlap = sum(idf(term) * p["job_kw_weights"].get(term, 1.0) for term in shared)
+
+    term_scores = sorted(
+        (idf(term) * p["job_kw_weights"].get(term, 1.0) for term in shared),
+        reverse=True
+    )
+    weighted_overlap = sum(term_scores[:TOP_N_TERMS_FOR_SCORING])
+
+    # BUGFIX (8a): gedeckelte Version von keyword_overlap für die
+    # Domänen-Mismatch-Prüfung weiter unten -- siehe Docstring.
+    capped_keyword_overlap = min(keyword_overlap, TOP_N_TERMS_FOR_SCORING)
 
     # Domänen-Match: stärkt echte thematische Treffer und bremst generische
     # Fehlmatches aus.
@@ -1392,6 +1565,13 @@ def relevance(qinfo, p):
     bl_match  = bool(qinfo["bundeslaender"] & {p["bundesland"].lower()}) if p["bundesland"] else False
     location_bonus = 1 if (loc_match or bl_match) else 0
 
+    # BUGFIX (9): ein reiner Ortstreffer darf einen klaren Domänen-Mismatch
+    # nicht überschreiben. Wenn die Query ein Domänen-Signal hat, aber keine
+    # Domäne mit dem Job teilt, wird der location_bonus unterdrückt --
+    # unabhängig davon, wie stark der textliche Overlap sonst ausfällt.
+    if query_domains and not shared_domains:
+        location_bonus = 0
+
     # BUGFIX (1): negierte Standorte dürfen keinen Bonus geben, sondern
     # werten stattdessen ab, wenn der Job trotzdem an diesem (negierten) Ort
     # liegt.
@@ -1411,7 +1591,8 @@ def relevance(qinfo, p):
 
     # Wenn eine Query eine klare Domäne hat, aber der Job keine passende Domäne
     # signalisiert, lassen wir ihn nicht in die hohe Relevanz rutschen.
-    if query_domains and not shared_domains and score > 0 and keyword_overlap <= 2:
+    # BUGFIX (8a): nutzt jetzt capped_keyword_overlap statt keyword_overlap.
+    if query_domains and not shared_domains and score > 0 and capped_keyword_overlap <= 2:
         score = max(score - 1, 0)
 
     # Standort-Bonus nur bei hoher textlicher Relevanz (score >= 1)

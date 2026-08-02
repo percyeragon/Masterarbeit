@@ -21,7 +21,7 @@ SIZE ?= full
 
 # Qrels-Split defaults (Train/Test für XGB-Training)
 TEST_FRAC ?= 0.3
-SEED ?= 69
+SEED ?= 13
 
 # Component-test defaults
 DATASET ?= natural

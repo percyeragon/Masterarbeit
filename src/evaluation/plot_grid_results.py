@@ -8,6 +8,16 @@ ohne jedes Mal alle Kombinationen aus run_pipeline_grid.py neu zu evaluieren.
 
 Ablage: src/evaluation/plot_grid_results.py (Import-Pfade unten gehen davon
 aus, dass das Skript neben run_pipeline_grid.py in src/evaluation/ liegt).
+
+Angepasst an das neue run_pipeline_grid.py:
+- grid_summary.csv hat jetzt Metrik-Spalten für JEDEN ausgewerteten k-Wert
+  (z.B. sowohl "nDCG@10" als auch "nDCG@100" in derselben Zeile) statt nur
+  "@10". Welcher k-Wert für die Plots verwendet wird, steuert --k.
+- Preprocessing ist jetzt stufenweise (pp_stage 0..5, pp_stage_label) statt
+  eines einzelnen "pp"-Booleans. Für Plot-Funktionen, die weiterhin ein
+  simples pp-An/Aus erwarten, wird unten ein abgeleiteter "pp"-Boolean
+  (pp_stage > 0) ergänzt.
+- Die per-Query-JSONs heißen jetzt "{tag}__k{k}.json" statt "{tag}.json".
 """
 
 import argparse
@@ -17,28 +27,26 @@ from pathlib import Path
 import pandas as pd
 
 from src.evaluation.plots import (
-    plot_metrics,
-    plot_delta_effects,
-    plot_heatmap,
-    plot_radar,
-    plot_component_importance,
-    plot_top_n_ranking,
-    plot_metric_correlation,
-    plot_precision_recall_scatter,
-    plot_metric_distribution,
-    plot_ablation_stacked,
-    plot_preprocessing_gain,
-    plot_win_loss_distribution,
-    plot_significance,
-    plot_pareto_complexity,
+    generate_clean_plot_suite,
 )
 
 
-def load_per_query(path: Path):
+def metric_labels(k: int):
+    return {
+        "precision": f"Precision@{k}",
+        "recall": f"Recall@{k}",
+        "f1": f"F1@{k}",
+        "mrr": f"MRR@{k}",
+        "ndcg": f"nDCG@{k}",
+    }
+
+
+def load_per_query(path: Path, k: int):
     """Lädt eine per-Query-JSON-Datei. Unterstützt sowohl das aktuelle
     {qid: {...}}-Format (nach dem normalize_per_query-Fix) als auch das
     alte Listen-Format (Liste von Dicts mit 'query_id'-Key), falls noch
-    ältere Ergebnisse im Ordner liegen."""
+    ältere Ergebnisse im Ordner liegen. k bestimmt beim alten Format, auf
+    welche Metric-Labels umbenannt wird (altes Format kannte nur ein k)."""
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -46,13 +54,7 @@ def load_per_query(path: Path):
         return data
 
     # Altes Format: Liste von Dicts mit kurzen Metric-Namen
-    rename = {
-        "precision": "Precision@10",
-        "recall": "Recall@10",
-        "f1": "F1@10",
-        "mrr": "MRR@10",
-        "ndcg": "nDCG@10",
-    }
+    rename = metric_labels(k)
     return {
         item["query_id"]: {
             rename.get(key, key): value
@@ -71,6 +73,16 @@ def main():
         help="Verzeichnis mit grid_summary.csv und den per-Query-JSONs "
              "(Standard: results/components, wie von run_pipeline_grid.py erzeugt).",
     )
+    parser.add_argument(
+        "--k",
+        type=int,
+        default=10,
+        help="Welcher k-Wert aus der grid_summary.csv für die Plots verwendet "
+             "wird (die CSV kann mehrere k-Spalten gleichzeitig enthalten, "
+             "z.B. nDCG@10 und nDCG@100 -- hier wird eine Metrik-Spaltengruppe "
+             "ausgewählt). Muss zu einem beim run_pipeline_grid.py-Lauf "
+             "übergebenen --k-Wert passen.",
+    )
     args = parser.parse_args()
 
     result_dir = Path(args.results_dir)
@@ -86,68 +98,40 @@ def main():
     df = pd.read_csv(summary_path)
     df["model"] = df["model"].astype(str)
 
-    # per-Query-JSONs für jedes Modell laden (für Win/Loss & Signifikanz)
+    M = metric_labels(args.k)
+    ndcg_col = M["ndcg"]
+
+    missing = [col for col in M.values() if col not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Spalten {missing} fehlen in {summary_path} für k={args.k}. "
+            f"Verfügbare Spalten: {list(df.columns)}. War run_pipeline_grid.py "
+            f"beim Erzeugen dieser CSV mit --k {args.k} unter den übergebenen "
+            f"k-Werten?"
+        )
+
+    # Abgeleiteter pp-Boolean für Plot-Funktionen, die weiterhin ein
+    # einfaches An/Aus statt der Stufen 0..5 erwarten.
+    if "pp_stage" in df.columns and "pp" not in df.columns:
+        df["pp"] = df["pp_stage"] > 0
+
+    # per-Query-JSONs für jedes Modell laden (für Win/Loss & Signifikanz),
+    # jetzt mit __k{k}-Suffix passend zum gewählten k.
     per_query_by_tag = {}
     for tag in df["model"]:
         safe = tag.replace("+", "_")
-        json_path = result_dir / f"{safe}.json"
+        json_path = result_dir / f"{safe}__k{args.k}.json"
         if json_path.exists():
-            per_query_by_tag[tag] = load_per_query(json_path)
+            per_query_by_tag[tag] = load_per_query(json_path, args.k)
         else:
-            print(f"[WARN] Keine per-Query-Datei für '{tag}' gefunden ({json_path}), übersprungen.")
+            print(f"[WARN] Keine per-Query-Datei für '{tag}' bei k={args.k} gefunden ({json_path}), übersprungen.")
 
     print("\n=== RESULTS ===")
-    print(df.sort_values("nDCG@10", ascending=False))
+    print(df.sort_values(ndcg_col, ascending=False))
 
-    plot_metrics(df, save_path=str(result_dir / "grid_plot_grouped.png"))
-    plot_delta_effects(df, save_path=str(result_dir / "grid_plot_delta.png"))
-    plot_heatmap(df, save_path=str(result_dir / "grid_plot_heatmap.png"))
-    plot_radar(df, save_path=str(result_dir / "grid_plot_radar.png"))
-    plot_top_n_ranking(
-        df, metric="nDCG@10", top_n=10,
-        save_path=str(result_dir / "grid_plot_top10_ndcg.png"),
-    )
-    plot_metric_correlation(df, save_path=str(result_dir / "grid_plot_metric_correlation.png"))
-    plot_precision_recall_scatter(df, save_path=str(result_dir / "grid_plot_precision_recall_scatter.png"))
-    plot_metric_distribution(df, save_path=str(result_dir / "grid_plot_metric_distribution.png"))
-    plot_component_importance(df, save_path=str(result_dir / "grid_plot_component_importance.png"))
+    generate_clean_plot_suite(df, output_dir=result_dir, k=args.k, top_n=10)
 
-    for metric in ["Precision@10", "Recall@10", "F1@10", "MRR@10", "nDCG@10"]:
-        plot_ablation_stacked(
-            df, metric=metric,
-            save_path=str(result_dir / f"grid_plot_ablation_stacked_{metric.replace('@', '_')}.png"),
-        )
-
-    plot_preprocessing_gain(df, metric="nDCG@10", save_path=str(result_dir / "grid_plot_pp_gain.png"))
-    plot_pareto_complexity(df, metric="nDCG@10", save_path=str(result_dir / "grid_plot_pareto.png"))
-
-    baseline_tag = "bm25" if "bm25" in per_query_by_tag else df.sort_values("nDCG@10").iloc[0]["model"]
-    best_tag = df.sort_values("nDCG@10", ascending=False).iloc[0]["model"]
-
-    if baseline_tag in per_query_by_tag and best_tag in per_query_by_tag and baseline_tag != best_tag:
-        plot_win_loss_distribution(
-            baseline_per_query=per_query_by_tag[baseline_tag],
-            model_per_query=per_query_by_tag[best_tag],
-            metric="nDCG@10",
-            baseline_name=baseline_tag,
-            model_name=best_tag,
-            save_path=str(result_dir / "grid_plot_win_loss.png"),
-        )
-        plot_significance(
-            baseline_per_query=per_query_by_tag[baseline_tag],
-            model_per_query=per_query_by_tag[best_tag],
-            metric="nDCG@10",
-            baseline_name=baseline_tag,
-            model_name=best_tag,
-            save_path=str(result_dir / "grid_plot_significance.png"),
-        )
-    else:
-        print(
-            "[WARN] Baseline oder bestes Modell nicht in per_query_by_tag gefunden — "
-            "Win/Loss & Signifikanz übersprungen"
-        )
-
-    print("\nAll plots regenerated.")
+    print("\nPlot regenerated.")
 
 
 if __name__ == "__main__":

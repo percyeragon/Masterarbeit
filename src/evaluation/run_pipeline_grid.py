@@ -3,12 +3,16 @@ Grid Evaluation für Retrieval Pipeline Kombinationen (sauber, single-process).
 
 - testet alle Kombinationen aus BM25 / Dense / RRF / Alpha / XGB
 - kombiniert mit Preprocessing / QE / KG / CE
+- Preprocessing wird stufenweise (kumulativ) angewendet statt als einzelnes
+  An/Aus-Flag, sodass der Beitrag jeder einzelnen Komponente sichtbar wird
+- Evaluation läuft für mehrere k-Werte gleichzeitig (Default: 10 und 100)
 - speichert Grid-Results + Plots
 """
 
 import argparse
 import itertools
 import json
+from typing import Dict, List, Tuple, Callable
 from pathlib import Path
 
 import pandas as pd
@@ -71,10 +75,6 @@ ALL_BASES = ["bm25", "dense", "rrf", "alpha", "xgb"]
 # =====================================================
 # CACHE-PFADE (konsistent zu rest_service.py)
 # =====================================================
-# Alle Modell-/Embedding-Caches leben unter models/. Das Verzeichnis wird
-# in main() einmalig sichergestellt, bevor DenseRetriever/SemanticSkillKG
-# etc. instanziiert werden -- das behebt den FileNotFoundError beim
-# np.save() von dense_embeddings.npy, falls models/ noch nicht existiert.
 MODELS_DIR = Path("models")
 XGB_MODEL_PATH = MODELS_DIR / "xgb_fusion.json"
 DENSE_CACHE_PATH = MODELS_DIR / "dense_embeddings.npy"
@@ -111,7 +111,21 @@ def load_qrels(path):
 
 
 # =====================================================
-# QUERY PREPROCESSING
+# METRIC-LABELS (k-abhängig)
+# =====================================================
+
+def metric_labels(k: int) -> Dict[str, str]:
+    return {
+        "precision": f"Precision@{k}",
+        "recall": f"Recall@{k}",
+        "f1": f"F1@{k}",
+        "mrr": f"MRR@{k}",
+        "ndcg": f"nDCG@{k}",
+    }
+
+
+# =====================================================
+# QUERY PREPROCESSING (jetzt stufenweise/kumulativ)
 # =====================================================
 # Reihenfolge und Methodennamen 1:1 wie im /search-Endpoint von
 # rest_service.py: spell_corrector.correct() und
@@ -122,10 +136,37 @@ def load_qrels(path):
 #
 # Reihenfolge: Rechtschreibkorrektur -> Abkürzungen -> Behördensprache
 # -> Schreibvarianten -> Komposita-Splitting.
+#
+# WICHTIG: Vorher wurde Preprocessing nur als ein einziges An/Aus-Flag
+# ("pp") ausgewertet, sodass der Grid nicht zeigen konnte, welcher der
+# fünf Preprocessing-Schritte wie viel zur nDCG/Recall-Verbesserung
+# beiträgt (bekannter Gap). Jetzt wird für jede Stufe 0..5 ein eigener,
+# vorverarbeiteter Query-Satz gebaut: Stufe 0 = keine Vorverarbeitung
+# (Baseline), Stufe n = die ersten n Schritte kumulativ angewendet,
+# Stufe 5 = vollständige Pipeline.
+
+PP_STEP_ORDER: List[str] = [
+    "spelling_correction",
+    "abbreviation_expansion",
+    "behoerdensprache_expansion",
+    "spelling_variant_normalization",
+    "compound_splitting",
+]
+
+# Stufen-Label wie in der Ergebnistabelle der Thesis (tab:preprocessing-gain)
+PP_STAGE_LABELS: List[str] = [
+    "baseline",
+    "spelling_correction",
+    "abbreviation_expansion",
+    "behoerdensprache_expansion",
+    "spelling_variant_normalization",
+    "compound_splitting",  # == vollständige Pipeline (Stufe 5)
+]
+
 
 class QueryPreprocessor:
 
-    def __init__(self, steps):
+    def __init__(self, steps: List[Tuple[str, Callable]]):
         """steps: Liste von (name: str, fn: Callable[[str], tuple[str, bool]])"""
         self.steps = steps
 
@@ -141,8 +182,7 @@ class QueryPreprocessor:
     def preprocess_queries(self, queries: dict) -> dict:
         """Gibt ein neues queries-dict mit vorverarbeitetem 'text' zurück.
         Der Originaltext bleibt unter '_original_text' erhalten, die
-        angewendeten Schritte unter '_preprocessing_applied' -- praktisch
-        fürs Debugging / für den per_query Export.
+        angewendeten Schritte unter '_preprocessing_applied'.
         """
         out = {}
         for qid, item in queries.items():
@@ -155,7 +195,10 @@ class QueryPreprocessor:
         return out
 
 
-def build_query_preprocessor(corpus: dict) -> QueryPreprocessor:
+def build_preprocessing_steps(corpus: dict) -> List[Tuple[str, Callable]]:
+    """Instanziiert jede Preprocessing-Komponente genau einmal (teure
+    Wörterbuch-/Vokabular-Aufbauten sollen nicht pro Stufe wiederholt
+    werden) und gibt sie in der festen Pipeline-Reihenfolge zurück."""
     spell_corrector = SpellCorrector(corpus)
     abbreviation_expander = AbbreviationExpander(
         custom_path=ABBREVIATION_CONFIG_PATH if ABBREVIATION_CONFIG_PATH.exists() else None
@@ -178,7 +221,21 @@ def build_query_preprocessor(corpus: dict) -> QueryPreprocessor:
         ("spelling_variant_normalization", variant_normalizer.expand_query),
         ("compound_splitting", compound_splitter.expand_query),
     ]
-    return QueryPreprocessor(steps)
+    assert [name for name, _ in steps] == PP_STEP_ORDER
+    return steps
+
+
+def build_staged_query_sets(steps: List[Tuple[str, Callable]], queries: dict) -> Dict[int, dict]:
+    """Baut für jede Stufe 0..len(steps) einen eigenen vorverarbeiteten
+    Query-Satz. Stufe 0 läuft ebenfalls durch QueryPreprocessor([]), damit
+    _original_text/_preprocessing_applied konsistent gesetzt sind, auch
+    wenn nichts verändert wird.
+    """
+    staged = {}
+    for stage in range(len(steps) + 1):
+        preprocessor = QueryPreprocessor(steps[:stage])
+        staged[stage] = preprocessor.preprocess_queries(queries)
+    return staged
 
 
 # =====================================================
@@ -186,27 +243,7 @@ def build_query_preprocessor(corpus: dict) -> QueryPreprocessor:
 # =====================================================
 
 def normalize_per_query(per_query, k):
-    """evaluate_model() liefert per_query als LISTE von Dicts mit kurzen,
-    kleingeschriebenen Keys ('query_id'/'precision'/'recall'/'f1'/'mrr'/
-    'ndcg'). plot_win_loss_distribution() und plot_significance() indizieren
-    aber direkt per per_query[qid][metric] und erwarten dieselben
-    Metric-Labels wie im Summary-DataFrame (z.B. 'nDCG@10').
-
-    Ohne diese Normalisierung schlägt set(per_query) in
-    plot_win_loss_distribution mit einem TypeError fehl, weil über eine
-    Liste von (unhashbaren) Dicts statt über Dict-Keys iteriert wird --
-    und selbst danach würde metric="nDCG@10" mit einem KeyError
-    fehlschlagen, weil die per-Query-Items nur "ndcg" kennen.
-
-    Wandelt die Liste daher in ein {qid: {"Precision@10": ..., ...}}-Dict um.
-    """
-    rename = {
-        "precision": f"Precision@{k}",
-        "recall": f"Recall@{k}",
-        "f1": f"F1@{k}",
-        "mrr": f"MRR@{k}",
-        "ndcg": f"nDCG@{k}",
-    }
+    rename = metric_labels(k)
     return {
         item["query_id"]: {
             rename.get(key, key): value
@@ -221,13 +258,13 @@ def normalize_per_query(per_query, k):
 # PLOTTING
 # =====================================================
 
-def plot_metrics(df, save_path):
+def plot_metrics(df, save_path, metrics):
+    """metrics: Liste der Spaltennamen, die als Balken geplottet werden
+    sollen (k-abhängig, siehe metric_labels())."""
 
     os.makedirs(Path(save_path).parent, exist_ok=True)
 
-    metrics = ["Recall@10", "MRR@10", "nDCG@10"]
-
-    df_sorted = df.sort_values("nDCG@10", ascending=False)
+    df_sorted = df.sort_values(metrics[-1], ascending=False)
 
     models = df_sorted["model"].tolist()
     x = np.arange(len(models))
@@ -270,7 +307,11 @@ def main():
     parser.add_argument("--skip-kg", action="store_true")
     parser.add_argument("--skip-ce", action="store_true")
     parser.add_argument("--normalize-scores", action="store_true")
-    parser.add_argument("--k", type=int, default=10)
+    # --k akzeptiert jetzt mehrere Werte, z.B. --k 10 100. Für jede
+    # Kombination werden alle angegebenen k-Werte ausgewertet und als
+    # eigene Spaltengruppe (Precision@10, Precision@100, ...) in dieselbe
+    # Zeile der grid_summary.csv geschrieben.
+    parser.add_argument("--k", nargs="+", type=int, default=[10, 100])
     parser.add_argument("--candidate-k", type=int, default=50)
     parser.add_argument("--alpha", type=float, default=0.2)
     parser.add_argument(
@@ -284,8 +325,15 @@ def main():
 
     dataset_path = Path(args.dataset)
 
-    # Modell-/Embedding-Cache-Verzeichnis sicherstellen (behebt
-    # FileNotFoundError beim np.save() von dense_embeddings.npy etc.)
+    # candidate_k muss mindestens so groß sein wie der größte k-Wert,
+    # sonst werden für Recall@100 etc. gar nicht genug Kandidaten gezogen.
+    if args.candidate_k < max(args.k):
+        print(
+            f"WARNUNG: --candidate-k ({args.candidate_k}) < max(--k) "
+            f"({max(args.k)}). Setze candidate_k auf {max(args.k)}."
+        )
+        args.candidate_k = max(args.k)
+
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     SEMANTIC_KG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -315,13 +363,18 @@ def main():
             doc_ids=bm25.doc_ids
         )
 
-    query_preprocessor = None
-    preprocessed_queries = None
+    # Preprocessing: Komponenten einmalig bauen, dann gestaffelte
+    # Query-Sets für alle Stufen 0..5 vorab berechnen (statt nur
+    # an/aus). Jede Komponente wird dabei weiterhin nur einmal
+    # instanziiert (teure Wörterbuch-/Vokabular-Aufbauten).
+    pp_steps = None
+    staged_queries = None
     if not args.skip_preprocessing:
         print("Initializing Query Preprocessing (Spell Correction, "
-              "Abbreviation Expansion, Spelling Variants, Behörden-Normalisierung)...")
-        query_preprocessor = build_query_preprocessor(corpus)
-        preprocessed_queries = query_preprocessor.preprocess_queries(queries)
+              "Abbreviation Expansion, Behörden-Normalisierung, "
+              "Spelling Variants, Compound Splitting)...")
+        pp_steps = build_preprocessing_steps(corpus)
+        staged_queries = build_staged_query_sets(pp_steps, queries)
 
     print("Initializing Semantic Skill KG (cache:", SEMANTIC_KG_CACHE_DIR, ")...")
     kg = SemanticSkillKG(corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
@@ -386,14 +439,23 @@ def main():
     # COMBINATIONS
     # =====================================================
 
-    pp_opts = [False] if (args.skip_preprocessing or query_preprocessor is None) else [False, True]
+    # pp_stage_opts: 0 = Baseline (keine Vorverarbeitung), 1..5 = jeweils
+    # kumulativ um einen weiteren Schritt erweitert (siehe PP_STAGE_LABELS).
+    # Bei --skip-preprocessing bzw. wenn keine Komponenten gebaut wurden,
+    # bleibt nur Stufe 0 übrig (entspricht dem alten pp_opts=[False]).
+    if args.skip_preprocessing or pp_steps is None:
+        pp_stage_opts = [0]
+    else:
+        pp_stage_opts = list(range(len(pp_steps) + 1))
+
     qe_opts = [False] if (args.skip_qe or query_expander is None) else [False, True]
     kg_opts = [False] if (args.skip_kg or kg_reranker is None) else [False, True]
     ce_opts = [False] if (args.skip_ce or ce_reranker is None) else [False, True]
 
-    combos = list(itertools.product(args.bases, pp_opts, qe_opts, kg_opts, ce_opts))
+    combos = list(itertools.product(args.bases, pp_stage_opts, qe_opts, kg_opts, ce_opts))
 
-    print(f"\nRunning {len(combos)} combinations...\n")
+    print(f"\nRunning {len(combos)} combinations x {len(args.k)} k-Werte "
+          f"({args.k}) = {len(combos) * len(args.k)} Evaluationsläufe...\n")
 
     RESULT_DIR = Path("results/components")
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
@@ -405,9 +467,10 @@ def main():
     # EVAL LOOP
     # =====================================================
 
-    for base, use_pp, use_qe, use_kg, use_ce in combos:
+    for base, pp_stage, use_qe, use_kg, use_ce in combos:
 
-        active_queries = preprocessed_queries if use_pp else queries
+        active_queries = queries if pp_stage == 0 else staged_queries[pp_stage]
+        pp_stage_label = PP_STAGE_LABELS[pp_stage]
 
         pipeline = ComponentPipeline(
             scorer=make_scorer(base),
@@ -419,36 +482,52 @@ def main():
             normalize_before_kg=args.normalize_scores,
         )
 
-        tag = pipeline.name + ("+pp" if use_pp else "")
+        tag = pipeline.name + (f"+pp_{pp_stage_label}" if pp_stage > 0 else "")
         print("->", tag)
 
-        metrics, per_query = evaluate_model(
-            pipeline.search,
-            active_queries,
-            qrels_test,
-            k=args.k
-        )
-
-        # per_query kommt aus evaluate_model als Liste von Dicts mit
-        # kurzen Metric-Namen ('ndcg' statt 'nDCG@10') -- für die Plots
-        # unten (win/loss, significance) auf {qid: {...}} mit den
-        # Summary-Metric-Labels normalisieren. Siehe normalize_per_query().
-        per_query_normalized = normalize_per_query(per_query, args.k)
-
-        rows.append({
+        row = {
             "model": tag,
-            "pp": use_pp,
+            "pp_stage": pp_stage,
+            "pp_stage_label": pp_stage_label,
+            # Einzelne Boolean-Spalten pro Preprocessing-Schritt, damit sich
+            # die Grid-Ergebnisse direkt nach jedem Schritt filtern lassen,
+            # unabhängig von der kumulativen Reihenfolge.
+            **{
+                f"pp_{step_name}": pp_stage >= (idx + 1)
+                for idx, step_name in enumerate(PP_STEP_ORDER)
+            },
             "qe": use_qe,
             "kg": use_kg,
             "ce": use_ce,
-            **metrics
-        })
+        }
 
-        per_query_by_tag[tag] = per_query_normalized
+        for k in args.k:
+            metrics, per_query = evaluate_model(
+                pipeline.search,
+                active_queries,
+                qrels_test,
+                k=k
+            )
 
-        safe = tag.replace("+", "_")
-        with open(RESULT_DIR / f"{safe}.json", "w") as f:
-            json.dump(per_query_normalized, f, indent=2)
+            per_query_normalized = normalize_per_query(per_query, k)
+
+            # evaluate_model() liefert metrics bereits mit den fertigen,
+            # k-abhängigen Spaltennamen (z.B. "Precision@10"), NICHT mit
+            # den kurzen Keys ('precision'/'recall'/...) -- die kurzen
+            # Keys gibt es nur in den per_query-Items (siehe
+            # normalize_per_query()). Deshalb hier direkt übernehmen statt
+            # über metric_labels() umzumappen; bei mehreren k-Werten pro
+            # Lauf landen "Precision@10" und "Precision@100" so
+            # nebeneinander in derselben Zeile, ohne sich zu überschreiben.
+            row.update(metrics)
+
+            per_query_by_tag[f"{tag}__k{k}"] = per_query_normalized
+
+            safe = tag.replace("+", "_")
+            with open(RESULT_DIR / f"{safe}__k{k}.json", "w") as f:
+                json.dump(per_query_normalized, f, indent=2)
+
+        rows.append(row)
 
     # =====================================================
     # SUMMARY
@@ -457,117 +536,14 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(RESULT_DIR / "grid_summary.csv", index=False)
 
-    # wichtig für stabile Plots
     df["model"] = df["model"].astype(str)
 
+    # Sortierung nach nDCG des größten angeforderten k-Werts (bisheriges
+    # Verhalten bei einem einzelnen --k entspricht dem alten Default).
+    sort_col = metric_labels(max(args.k))["ndcg"]
+
     print("\n=== RESULTS ===")
-    print(df.sort_values("nDCG@10", ascending=False))
-
-    # =====================================================
-    # PLOTS
-    # =====================================================
-
-    plot_metrics(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_grouped.png")
-    )
-
-    plot_delta_effects(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_delta.png")
-    )
-
-    plot_heatmap(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_heatmap.png")
-    )
-
-    plot_radar(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_radar.png")
-    )
-
-    plot_top_n_ranking(
-        df,
-        metric="nDCG@10",
-        top_n=10,
-        save_path=str(RESULT_DIR / "grid_plot_top10_ndcg.png")
-    )
-
-    plot_metric_correlation(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_metric_correlation.png")
-    )
-
-    plot_precision_recall_scatter(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_precision_recall_scatter.png")
-    )
-
-    plot_metric_distribution(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_metric_distribution.png")
-    )
-
-    # component_importance und ablation_stacked benötigen die booleschen
-    # pp/qe/kg/ce-Spalten, die oben beim Bauen der rows mit aufgenommen wurden
-    plot_component_importance(
-        df,
-        save_path=str(RESULT_DIR / "grid_plot_component_importance.png")
-    )
-
-    for metric in ["Precision@10", "Recall@10", "F1@10", "MRR@10", "nDCG@10"]:
-        plot_ablation_stacked(
-            df,
-            metric=metric,
-            save_path=str(RESULT_DIR / f"grid_plot_ablation_stacked_{metric.replace('@', '_')}.png")
-        )
-
-    # =====================================================
-    # NEUE PLOTS
-    # =====================================================
-
-    plot_preprocessing_gain(
-        df,
-        metric="nDCG@10",
-        save_path=str(RESULT_DIR / "grid_plot_pp_gain.png")
-    )
-
-    plot_pareto_complexity(
-        df,
-        metric="nDCG@10",
-        save_path=str(RESULT_DIR / "grid_plot_pareto.png")
-    )
-
-    # Baseline = reines bm25 ohne jeden Modifier (falls in den Kombinationen enthalten)
-    baseline_tag = "bm25" if "bm25" in per_query_by_tag else df.sort_values("nDCG@10").iloc[0]["model"]
-    best_tag = df.sort_values("nDCG@10", ascending=False).iloc[0]["model"]
-
-    if baseline_tag in per_query_by_tag and best_tag in per_query_by_tag and baseline_tag != best_tag:
-        plot_win_loss_distribution(
-            baseline_per_query=per_query_by_tag[baseline_tag],
-            model_per_query=per_query_by_tag[best_tag],
-            metric="nDCG@10",
-            baseline_name=baseline_tag,
-            model_name=best_tag,
-            save_path=str(RESULT_DIR / "grid_plot_win_loss.png")
-        )
-
-        plot_significance(
-            baseline_per_query=per_query_by_tag[baseline_tag],
-            model_per_query=per_query_by_tag[best_tag],
-            metric="nDCG@10",
-            baseline_name=baseline_tag,
-            model_name=best_tag,
-            save_path=str(RESULT_DIR / "grid_plot_significance.png")
-        )
-    else:
-        print(
-            "[WARN] Baseline oder bestes Modell nicht in per_query_by_tag gefunden — Win/Loss & Signifikanz übersprungen")
-
-
-    print("\nAll plots generated.")
-
+    print(df.sort_values(sort_col, ascending=False))
 
 
 if __name__ == "__main__":

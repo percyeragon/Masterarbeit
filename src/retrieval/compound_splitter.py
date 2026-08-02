@@ -34,6 +34,30 @@ beim Indexing angewendet werden (z.B. als zusätzlicher Tokenizer-Schritt
 in BM25Retriever). split_text() ist bewusst als eigenständige,
 wiederverwendbare Methode gehalten, damit sie später auch dort
 eingehängt werden kann, ohne die Klasse zu duplizieren.
+
+BUGFIX (5): Der Vokabular-Aufbau filterte bisher nur nach einer
+MINDEST-Gesamthäufigkeit (`min_frequency`, Default 2). In einem Corpus aus
+öffentlichen Stellenausschreibungen kommen hochgenerische Verwaltungs-
+Morpheme wie "Land", "Amt", "Stadt", "Bau", "Dienst" aber nicht zweimal,
+sondern hunderte Male vor (praktisch jede Behörde heißt "Land X", "Amt für
+Y", "Stadt Z" ...). Wurde ein Kompositum über eines dieser Fragmente
+gesplittet, hängte der Splitter sie an die Query an -- und weil diese
+Fragmente in einem riesigen Anteil ALLER Dokumente vorkommen, matchten sie
+praktisch jedes Dokument gleichermaßen. BM25 summiert Scores pro Query-
+Term: ein extrem generischer zusätzlicher Term addiert dann Rauschen auf
+fast alle Dokumente, statt zu differenzieren, und verwässert dadurch das
+Ranking -- Dokumente, die eigentlich nur über generische Verwaltungswörter
+"matchen", rutschen nach oben und verdrängen echte Treffer aus den Top-k.
+Das erklärte den beobachteten Effekt, dass Preprocessing (`pp=True`) den
+gemessenen Recall/nDCG über praktisch alle Retrieval-Basen hinweg (BM25,
+Dense, Alpha, XGB) verschlechterte, statt ihn zu verbessern.
+
+Der Fix ergänzt die Mindesthäufigkeit um eine Dokumentfrequenz-Obergrenze
+(`max_doc_ratio`): ein Wort wird nur dann als gültiger Split-Bestandteil
+ins Vokabular aufgenommen, wenn es zusätzlich in höchstens einem
+bestimmten Anteil ALLER Dokumente vorkommt. Hochgenerische Morpheme fallen
+dadurch heraus, während spezifische Fachbegriffe (die nur in einem
+thematisch begrenzten Ausschnitt des Corpus vorkommen) erhalten bleiben.
 """
 
 import json
@@ -68,8 +92,16 @@ class CompoundSplitter:
         min_word_length: minimale Länge eines Teilworts, damit es als
             gültiger Split-Bestandteil zählt (verhindert Sinnlos-Splits
             wie "e" + "beauftragter")
-        min_frequency: minimale Häufigkeit im Korpus, damit ein Wort ins
-            Vokabular aufgenommen wird (filtert Tippfehler/Einzelvorkommen)
+        min_frequency: minimale Gesamthäufigkeit im Korpus, damit ein Wort
+            ins Vokabular aufgenommen wird (filtert Tippfehler/Einzelvorkommen)
+        max_doc_ratio: BUGFIX (5) -- Obergrenze für den Anteil der
+            Dokumente, in denen ein Wort vorkommen darf, damit es als
+            Split-Bestandteil zugelassen wird. Verhindert, dass
+            hochgenerische Verwaltungs-Morpheme ("land", "amt", "stadt",
+            "bau", "dienst" ...), die in einem Großteil aller
+            Stellenausschreibungen auftauchen, als Split-Fragmente in die
+            Query injiziert werden und dort praktisch jedes Dokument
+            gleichermaßen treffen (Ranking-Rauschen statt Signal).
         max_split_depth: maximale Rekursionstiefe beim Zerlegen (verhindert
             pathologische Laufzeiten bei sehr langen Token)
         min_query_word_length: Query-Token unterhalb dieser Länge werden
@@ -83,6 +115,7 @@ class CompoundSplitter:
         custom_path: Optional[Path] = None,
         min_word_length: int = 4,
         min_frequency: int = 2,
+        max_doc_ratio: float = 0.15,
         max_split_depth: int = 4,
         min_query_word_length: int = 8,
     ):
@@ -90,7 +123,7 @@ class CompoundSplitter:
         self.max_split_depth = max_split_depth
         self.min_query_word_length = min_query_word_length
 
-        self._known_words: set = self._build_vocabulary(corpus, min_frequency)
+        self._known_words: set = self._build_vocabulary(corpus, min_frequency, max_doc_ratio)
 
         if custom_path is not None and Path(custom_path).exists():
             extra = self._load_custom_words(custom_path)
@@ -98,8 +131,9 @@ class CompoundSplitter:
             self._known_words |= extra
 
         logger.info(
-            "CompoundSplitter initialisiert: %d Vokabeln (min_frequency=%d, min_word_length=%d).",
-            len(self._known_words), min_frequency, min_word_length,
+            "CompoundSplitter initialisiert: %d Vokabeln (min_frequency=%d, "
+            "max_doc_ratio=%.2f, min_word_length=%d).",
+            len(self._known_words), min_frequency, max_doc_ratio, min_word_length,
         )
 
         # Rekursions-Cache pro Instanz (Vokabular ändert sich nur bei Reload,
@@ -117,17 +151,41 @@ class CompoundSplitter:
             data = json.load(f)
         return {w.lower() for w in data.get("words", []) if len(w) >= 2}
 
-    def _build_vocabulary(self, corpus: dict, min_frequency: int) -> set:
-        counts: Counter = Counter()
+    def _build_vocabulary(self, corpus: dict, min_frequency: int, max_doc_ratio: float) -> set:
+        """
+        BUGFIX (5): zusätzlich zur bisherigen Gesamthäufigkeit (`term_counts`)
+        wird jetzt auch gezählt, in wie vielen EINZELNEN Dokumenten ein Wort
+        vorkommt (`doc_counts`, pro Dokument je Wort maximal einmal gezählt).
+        Ein Wort muss beide Kriterien erfüllen, um ins Split-Vokabular
+        aufgenommen zu werden:
+          - term_counts[word] >= min_frequency  (wie bisher: kein Einzel-
+            vorkommen/Tippfehler)
+          - doc_counts[word] / n_docs <= max_doc_ratio  (NEU: kein
+            hochgenerisches Wort, das ohnehin in fast jedem Dokument steht
+            und daher kein Unterscheidungssignal liefert)
+        """
+        term_counts: Counter = Counter()
+        doc_counts: Counter = Counter()
+        n_docs = max(len(corpus), 1)
+
         for doc in corpus.values():
             text = doc.get("text")
             if not text:
                 continue
+            tokens_in_doc = set()
             for token in _WORD_PATTERN.findall(text):
                 if len(token) >= self.min_word_length:
-                    counts[token.lower()] += 1
+                    token_lower = token.lower()
+                    term_counts[token_lower] += 1
+                    tokens_in_doc.add(token_lower)
+            for token_lower in tokens_in_doc:
+                doc_counts[token_lower] += 1
 
-        vocabulary = {word for word, freq in counts.items() if freq >= min_frequency}
+        vocabulary = {
+            word for word, freq in term_counts.items()
+            if freq >= min_frequency
+            and (doc_counts[word] / n_docs) <= max_doc_ratio
+        }
         return vocabulary
 
     # -----------------------------------------------------------------
