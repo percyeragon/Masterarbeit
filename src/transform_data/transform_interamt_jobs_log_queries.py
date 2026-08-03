@@ -85,9 +85,14 @@ STOPWORDS = {
     "in", "am", "zu", "zum", "zur", "auf", "bei", "als", "einer", "eine", "einen", "einem",
     "sowie", "bzw", "oder", "auch", "mehr", "sehr", "dass", "wenn", "sind", "wird", "werden",
     "stelle", "stellen", "job", "jobs", "bewerbung", "bewerber", "profil", "anfrage", "gesucht",
-    "sucht", "arbeiten", "arbeits", "team", "bereich", "verwaltung", "behörde", "amt", "öffentliche",
-    "oeffentliche", "public", "service", "dienst", "dienstleistung"
+    "sucht", "arbeiten", "arbeits", "team", "bereich",
 }
+# "verwaltung", "amt", "behörde", "dienst" u.ä. waren früher Stopwords, sind
+# aber genau die Begriffe, die eine Query fachlich von einer reinen
+# Orts-Query unterscheiden (z.B. "Verwaltung Zwickau" vs. "Zwickau"). Wurden
+# sie entfernt, kollabierte die Query auf den Ortsnamen allein und jeder Job
+# mit diesem Ort/dieser Ortserwähnung bekam automatisch score=3 – unabhängig
+# davon, ob es sich überhaupt um eine Verwaltungsstelle handelte.
 
 
 def build_job_text(rec):
@@ -126,6 +131,15 @@ def score_job(query_tokens, job, idf):
     job_set = title_set | set(job["body_tokens"])
     matched = query_set & job_set
     if not matched:
+        return 0, 0.0
+
+    # Bei Mehrwort-Queries muss die Mehrheit der distinkten Query-Begriffe
+    # im Job auftauchen. Ohne dieses Count-Kriterium reicht ein einzelner
+    # hochgewichteter Token (z.B. ein Ortsname oder eine generische
+    # Bildungsfloskel wie "Masterabschluss"), um die IDF-Coverage-Schwellen
+    # unten allein zu erreichen – obwohl der eigentliche fachliche Begriff
+    # der Query ("Techniker", "Biologie", ...) gar nicht im Job vorkommt.
+    if len(query_set) > 1 and len(matched) / len(query_set) <= 0.5:
         return 0, 0.0
 
     query_weight = sum(idf.get(t, 1.0) for t in query_set)
