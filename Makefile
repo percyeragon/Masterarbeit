@@ -8,6 +8,7 @@ DATA_DIR := data/processed
 TRANSFORM_MIXED := src.transform_data.transform_interamt_jobs_mixed_queries
 TRANSFORM_EXPERT := src.transform_data.transform_interamt_jobs_expert_queries
 SPLIT_QRELS_SCRIPT := src.scripts.split_qrels
+EXTRACT_QUERIES_SCRIPT := src.scripts.extract_queries_from_log
 
 # Evaluation scripts
 RUN_SCRIPT := src.evaluation.run_experiments
@@ -29,6 +30,11 @@ BASE ?= bm25
 
 # Plot-only defaults (siehe 'plots'-Target)
 RESULTS_DIR ?= results/components
+
+# Log-Query-Extraktion defaults (siehe 'extract-queries-from-log'-Target)
+LOG_INPUT ?= data/raw/gesamt.log
+QUERIES_OUT ?= data/raw/queries_from_log.jsonl
+MIN_COUNT ?= 1
 
 # REST Service
 API_MODULE := src.api.rest_service:app
@@ -54,7 +60,7 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-mixed transform-expert natural keyword mixed component grid split-qrels serve train-xgb plots clean
+.PHONY: help setup transform-mixed transform-expert natural keyword mixed component grid split-qrels serve train-xgb plots clean extract-queries-from-log
 
 help:
 	@echo "Targets:"
@@ -68,6 +74,7 @@ help:
 	@echo "  make grid DATASET=natural [BASES=\"bm25 dense\"] [SKIP_QE=1] [SKIP_KG=1] [SKIP_CE=1] [NORM=1] [K=10] [CANDIDATE_K=50] [ALPHA=0.2]"
 	@echo "  make plots [RESULTS_DIR=results/components]  (Plots aus vorhandenen Grid-Ergebnissen neu erzeugen, ohne Retrieval)"
 	@echo "  make split-qrels DATASET=expert [TEST_FRAC=0.2] [SEED=42]  (manuell neu splitten, ohne neu zu transformieren)"
+	@echo "  make extract-queries-from-log [LOG_INPUT=data/raw/gesamt.log] [QUERIES_OUT=data/raw/queries_from_log.jsonl] [MIN_COUNT=1]"
 	@echo "  make serve [PORT=8080]"
 	@echo "  make train-xgb"
 	@echo "  make clean"
@@ -105,6 +112,24 @@ transform-expert:
 		--dataset $(DATA_DIR)/jobs_interamt_expert \
 		--test-frac $(TEST_FRAC) \
 		--seed $(SEED)
+
+# =====================================================
+# QUERIES AUS PRODUKTIONS-LOG EXTRAHIEREN
+# =====================================================
+# Baut aus einem Interamt-Stellensuche-Logfile eine queries.jsonl (nur
+# Zeilen mit nicht-leerem suchText, dedupliziert nach Parameter-Kombination).
+# Kann direkt als --queries für transform-expert genutzt werden (z.B. indem
+# man QUERIES_RAW oben auf QUERIES_OUT umbiegt oder beim Aufruf überschreibt:
+# make transform-expert QUERIES_RAW=data/raw/queries_from_log.jsonl).
+#
+# Beispiele:
+#   make extract-queries-from-log
+#   make extract-queries-from-log LOG_INPUT=data/raw/gesamt.log MIN_COUNT=2
+extract-queries-from-log:
+	$(PYTHON) -m $(EXTRACT_QUERIES_SCRIPT) \
+		--input $(LOG_INPUT) \
+		--output $(QUERIES_OUT) \
+		--min-count $(MIN_COUNT)
 
 # =====================================================
 # FULL EXPERIMENTS (alle Modelle auf einmal, run_experiments.py)
