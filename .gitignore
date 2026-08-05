@@ -26,6 +26,5 @@ Thumbs.db
 # Data and logs
 data/processed/
 logs/
-*.log
 results/
 models
