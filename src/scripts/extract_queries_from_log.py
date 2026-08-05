@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""
-Extrahiert Suchanfragen aus einem Interamt-Stellensuche-Logfile und baut daraus
-eine queries.jsonl im Format {"_id": ..., "text": ...} fuer
-transform_dtag_to_beir.py.
+"""Extract queries from an Interamt search logfile and write a JSONL file.
 
-Nur Zeilen mit nicht-leerem suchText werden beruecksichtigt (reine
-Filter-only-Suchen ohne Freitext werden verworfen, da sie textlich kein
-Signal fuer die Query-Keyword-/Domain-Erkennung liefern).
+Produces lines like {"_id": ..., "text": ..., "count": N, "params": {...}}
+by default `params` is omitted unless `--include-params` is set.
 
-Nutzung:
+Only lines with a non-empty `suchText` are considered (filter-only searches
+without free text are ignored because they provide no textual signal).
+
+Usage:
     python3 extract_queries_from_log.py --input gesamt.log --output queries.jsonl
+    python3 extract_queries_from_log.py --input - --output queries.jsonl  # read stdin
 """
+from __future__ import annotations
+
 import argparse
-import csv
 import json
 import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
 
 LOG_LINE_RE = re.compile(
     r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ DEBUG \S+ \[(\S+)\] '
@@ -92,11 +94,6 @@ BESCHAEFTIGUNGSDAUER_LABELS = {
     'BEFRISTET_OPTION_UNBEFRISTET': 'befristet mit Übernahmeoption',
 }
 
-# Grobe Zuordnung von 2-stelligem PLZ-Praefix zur naechstgelegenen Grossstadt.
-# Approximation ueber die deutschen PLZ-Leitzonen (01-99), KEINE echte
-# Geocodierung. Fuer Ballungsraeume brauchbar, bei laendlichen PLZ ungenau.
-# Bei Bedarf durch eine echte PLZ->Ort-Zuordnung ersetzen (z.B. pgeocode mit
-# lokalem GeoNames-Datensatz, falls Netzwerkzugriff verfuegbar ist).
 PLZ_PREFIX_CITY = {
     '01': 'Dresden', '02': 'Bautzen', '03': 'Cottbus', '04': 'Leipzig',
     '06': 'Halle', '07': 'Gera', '08': 'Zwickau', '09': 'Chemnitz',
@@ -125,50 +122,53 @@ PLZ_PREFIX_CITY = {
 }
 
 
-def plz_to_city(plz):
-    return PLZ_PREFIX_CITY.get(plz[:2])
+def plz_to_city(plz: str) -> Optional[str]:
+    return PLZ_PREFIX_CITY.get(plz[:2]) if plz and len(plz.strip()) >= 2 else None
 
 
-def multi_label(raw, mapping, joiner=' oder '):
+def multi_label(raw: str, mapping: Dict[str, str], joiner: str = ' oder ') -> str:
     parts = raw.split('|')
     labels = [mapping.get(p, p.replace('_', ' ').lower()) for p in parts]
     return joiner.join(labels)
 
 
-def cluster_to_text(raw):
+def cluster_to_text(raw: str) -> str:
     return raw.replace('_', ' ').lower().replace('|', ' oder ')
 
 
-def parse_log(input_path):
-    """Liest das Logfile und gibt eine Liste von Parameter-Dicts zurueck
-    (eine pro geloggter Stellensuche-Zeile, id-basierte Jobdetail-Abrufe
-    ausgeschlossen)."""
-    rows = []
-    with open(input_path, encoding='utf-8', errors='replace') as f:
-        for line in f:
-            line = line.rstrip('\n')
-            if not line.strip():
-                continue
-            m = LOG_LINE_RE.match(line)
-            if not m:
-                continue
-            _ts, _thread, params_str, treffer = m.groups()
-            if 'id=' in params_str:
-                # Jobdetail-Abruf per konkreter Stellen-ID, keine Suche
-                continue
-            params = {}
-            for pm in PARAM_RE.finditer(params_str):
-                key, val = pm.groups()
-                if val.startswith("'") and val.endswith("'"):
-                    val = val[1:-1]
-                params[key] = val
+def parse_log(input_source: Iterable[str]) -> List[Dict[str, str]]:
+    """Parse lines from a logfile iterable and return a list of param dicts.
+
+    Accepts any iterable of lines (file, stdin, list of strings).
+    """
+    rows: List[Dict[str, str]] = []
+    for raw_line in input_source:
+        line = raw_line.rstrip('\n')
+        if not line.strip():
+            continue
+        m = LOG_LINE_RE.match(line)
+        if not m:
+            continue
+        _ts, _thread, params_str, treffer = m.groups()
+        if 'id=' in params_str:
+            # Job detail fetch by concrete job ID, not a search
+            continue
+        params: Dict[str, str] = {}
+        for pm in PARAM_RE.finditer(params_str):
+            key, val = pm.groups()
+            if val.startswith("'") and val.endswith("'"):
+                val = val[1:-1]
+            params[key] = val
+        try:
             params['treffer'] = int(treffer)
-            rows.append(params)
+        except Exception:
+            params['treffer'] = treffer
+        rows.append(params)
     return rows
 
 
-def build_text(row):
-    parts = []
+def build_text(row: Dict[str, str]) -> str:
+    parts: List[str] = []
 
     such = (row.get('suchText') or '').strip()
     if such:
@@ -233,12 +233,12 @@ def build_text(row):
     return ' '.join(parts)
 
 
-def dedupe_key(row):
+def dedupe_key(row: Dict[str, str]) -> Tuple[str, ...]:
     """Eindeutige Kombination aus allen Suchparametern (ohne treffer)."""
     return tuple(sorted((k, v) for k, v in row.items() if k != 'treffer'))
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--input', required=True, help='Pfad zum Logfile (z.B. gesamt.log)')
     ap.add_argument('--output', required=True, help='Pfad zur Ausgabe-queries.jsonl')
@@ -247,39 +247,101 @@ def main():
         help='Mindestanzahl an Vorkommen im Log, damit eine Query-Kombination '
              'aufgenommen wird (Default: 1 = alle, auch einmalige)'
     )
+    ap.add_argument('--include-params', action='store_true', help='Include original search params in output JSON')
+    ap.add_argument('--min-treffer', type=int, default=0, help='Ignore searches with fewer hits than this (default: 0)')
+    ap.add_argument('--verbose', action='store_true', help='Verbose logging to stderr')
     args = ap.parse_args()
 
     input_path = Path(args.input)
-    if not input_path.exists():
-        sys.exit(f"FEHLER: Input-Datei nicht gefunden: {input_path}")
+    # Support reading from stdin when input is '-'
+    if args.input == '-':
+        if args.verbose:
+            print("Lese von stdin ...", file=sys.stderr)
+        lines = sys.stdin
+    else:
+        if not input_path.exists():
+            sys.exit(f"FEHLER: Input-Datei nicht gefunden: {input_path}")
+        if args.verbose:
+            print(f"Lese {input_path} ...", file=sys.stderr)
+        lines = open(input_path, encoding='utf-8', errors='replace')
 
-    print(f"Lese {input_path} ...")
-    rows = parse_log(input_path)
-    print(f"Such-Zeilen (ohne Jobdetail-Abrufe): {len(rows)}")
+    try:
+        rows = parse_log(lines)
+    finally:
+        if args.input != '-':
+            try:
+                lines.close()
+            except Exception:
+                pass
 
-    # Nur Zeilen mit echtem Freitext (suchText nicht leer)
+    if args.verbose:
+        print(f"Such-Zeilen (ohne Jobdetail-Abrufe): {len(rows)}", file=sys.stderr)
+
+    # Only rows with real free text (suchText not empty)
     with_text = [r for r in rows if (r.get('suchText') or '').strip()]
-    print(f"Davon mit nicht-leerem suchText: {len(with_text)}")
+    if args.verbose:
+        print(f"Davon mit nicht-leerem suchText: {len(with_text)}", file=sys.stderr)
 
-    # Eindeutige Parameter-Kombinationen zaehlen
+    # Optionally filter by min_treffer
+    if args.min_treffer > 0:
+        before = len(with_text)
+        with_text = [r for r in with_text if int(r.get('treffer') or 0) >= args.min_treffer]
+        if args.verbose:
+            print(f"Filtered by min_treffer={args.min_treffer}: {before} -> {len(with_text)}", file=sys.stderr)
+
+    # Count unique parameter combinations
     counts = Counter(dedupe_key(r) for r in with_text)
-    unique_rows = {}
+    unique_rows: Dict[Tuple[str, ...], Dict[str, str]] = {}
     for r in with_text:
         unique_rows[dedupe_key(r)] = r
 
     kept = [(k, v) for k, v in unique_rows.items() if counts[k] >= args.min_count]
-    kept.sort(key=lambda kv: -counts[kv[0]])
-    print(f"Eindeutige Kombinationen (>= {args.min_count}x vorgekommen): {len(kept)}")
+    kept.sort(key=lambda kv: (-counts[kv[0]], kv[0]))
+    if args.verbose:
+        print(f"Eindeutige Kombinationen (>= {args.min_count}x vorgekommen): {len(kept)}", file=sys.stderr)
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, 'w', encoding='utf-8') as f:
         for i, (key, row) in enumerate(kept, 1):
-            qid = f"log_{i:05d}"
-            text = build_text(row)
-            f.write(json.dumps({'_id': qid, 'text': text}, ensure_ascii=False) + '\n')
+            qid_base = f"log_{i:05d}"
+            # Clean query: remove surrounding/embedded quotes and trim
+            raw_search = (row.get('suchText') or '').strip()
+            query = raw_search.replace('"', '').replace("'", '').strip()
 
-    print(f"Geschrieben: {output_path} ({len(kept)} Queries)")
+            # Build metadata including Ort (city) and Entfernung (distance)
+            plz = (row.get('plz') or '').strip()
+            city = plz_to_city(plz)
+            entf = (row.get('maxEntfernung') or '').strip() or None
+
+            metadata = {
+                'postal_code': plz or None,
+                'location': city,
+                'radius': entf,
+                'num_hits': row.get('treffer'),
+                'specialization': row.get('fachrichtungCluster'),
+                'employment_type': row.get('dienstverhaeltnisse'),
+                'career_group': row.get('laufbahnGruppe'),
+                'qualification_min': row.get('qualifikationVon'),
+                'qualification_max': row.get('qualifikationBis'),
+                'salary_min': row.get('besoldungVon'),
+                'salary_max': row.get('besoldungBis'),
+                'work_time': row.get('teilzeit'),
+                'contract_duration': row.get('beschaeftigungsdauer'),
+                'workplace': row.get('dienstort'),
+                'published_since': row.get('veroeffentlichtSeit'),
+            }
+
+            repeats = int(counts[key]) if counts[key] and int(counts[key]) > 0 else 1
+            for j in range(repeats):
+                out_id = qid_base if repeats == 1 else f"{qid_base}_{j+1:02d}"
+                out = {'_id': out_id, 'text': query or build_text(row), 'metadata': metadata}
+                if args.include_params:
+                    out['params'] = row
+                f.write(json.dumps(out, ensure_ascii=False) + '\n')
+
+    if args.verbose:
+        print(f"Geschrieben: {output_path} ({len(kept)} Queries)", file=sys.stderr)
 
 
 if __name__ == '__main__':

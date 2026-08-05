@@ -4,7 +4,14 @@ import math
 import random
 import re
 import sys
+from math import atan2, cos, radians, sin, sqrt
 from pathlib import Path
+
+try:
+    import pgeocode
+    _NOMINATIM = pgeocode.Nominatim("de")
+except ImportError:
+    _NOMINATIM = None
 
 
 def parse_args():
@@ -80,6 +87,285 @@ def get_ort(rec):
     return ort, bl
 
 
+def _first_present(rec, *keys):
+    """Gibt den Wert des ersten vorhandenen, nicht-leeren Keys zurück.
+    Für Felder, deren genauer Name im rohen Interamt-JSON unsicher ist,
+    probieren wir mehrere Kandidaten-Namen durch (siehe FIELD_COVERAGE-Report
+    am Skriptende, der zeigt, welcher Kandidat tatsächlich trifft)."""
+    for k in keys:
+        if k in rec and rec[k] not in (None, "", []):
+            return rec[k]
+    return None
+
+
+# Vokabular-Mismatch: die Interamt-Suche verwendet für 'dienstverhaeltnisse'
+# ein anderes Enum als die Jobs für 'dienstverhaeltnise[].type' (verifiziert
+# anhand von output_v1.json: Job-Typen sind ANGESTELLTER/BEAMTER/
+# BEAMTENANWAERTER/AUSZUBILDENDER/PRAKTIKUM/DUALES_STUDIUM/RUHESTAND, aber
+# die Suchparameter kennen nur ARBEITNEHMER/BEAMTER/RUHESTAND/
+# AUSBILDUNGPRAKTIKUMDUALES_STUDIUM). Ohne dieses Mapping würde ein
+# hartes ARBEITNEHMER == ANGESTELLTER? nie matchen und sämtliche
+# Angestellten-Jobs bei jeder Anfrage mit employment_type=ARBEITNEHMER
+# fälschlich ausschließen.
+EMPLOYMENT_TYPE_MAP = {
+    "ARBEITNEHMER": {"ANGESTELLTER"},
+    "BEAMTER": {"BEAMTER"},
+    "RUHESTAND": {"RUHESTAND"},
+    "AUSBILDUNGPRAKTIKUMDUALES_STUDIUM": {"AUSZUBILDENDER", "PRAKTIKUM", "DUALES_STUDIUM", "BEAMTENANWAERTER"},
+}
+
+# Job-seitig ist laufbahngruppe freier Text (siehe output_v1.json), die
+# Query-Metadaten nutzen ein festes Enum. Normalisierung über Teilstring-
+# Regeln; Werte wie "Gruppen W"/"Gruppen AW"/bare "2./3./4. Einstiegsamt"
+# (ohne "der X. Laufbahngruppe"-Zusatz) kommen im Enum nicht vor und bleiben
+# absichtlich ungemappt (kein Fehler, sondern eine reale Lücke im Enum).
+_LAUFBAHNGRUPPE_RULES = [
+    (re.compile(r"1\.\s*einstiegsamt.*1\.\s*laufbahngruppe", re.IGNORECASE), "ERSTES_EINSTIEGSAMT_ERSTE_LAUFBAHNGRUPPE"),
+    (re.compile(r"2\.\s*einstiegsamt.*1\.\s*laufbahngruppe", re.IGNORECASE), "ZWEITES_EINSTIEGSAMT_ERSTE_LAUFBAHNGRUPPE"),
+    (re.compile(r"1\.\s*einstiegsamt.*2\.\s*laufbahngruppe", re.IGNORECASE), "ERSTES_EINSTIEGSAMT_ZWEITE_LAUFBAHNGRUPPE"),
+    (re.compile(r"2\.\s*einstiegsamt.*2\.\s*laufbahngruppe", re.IGNORECASE), "ZWEITES_EINSTIEGSAMT_ZWEITE_LAUFBAHNGRUPPE"),
+    (re.compile(r"laufbahngruppe\s*1\b|laufbahngruppe\s*eins", re.IGNORECASE), "LAUFBAHNGRUPPE_EINS"),
+    (re.compile(r"laufbahngruppe\s*2\b|laufbahngruppe\s*zwei", re.IGNORECASE), "LAUFBAHNGRUPPE_ZWEI"),
+    (re.compile(r"1\.\s*qualifikationsebene", re.IGNORECASE), "ERSTE_QUALIFIKATIONS_EBENE"),
+    (re.compile(r"2\.\s*qualifikationsebene", re.IGNORECASE), "ZWEITE_QUALIFIKATIONS_EBENE"),
+    (re.compile(r"3\.\s*qualifikationsebene", re.IGNORECASE), "DRITTE_QUALIFIKATIONS_EBENE"),
+    (re.compile(r"4\.\s*qualifikationsebene", re.IGNORECASE), "VIERTE_QUALIFIKATIONS_EBENE"),
+    (re.compile(r"gruppe(n)?\s*a\b.*(übergreifend|uebergreifend)", re.IGNORECASE), "GRUPPE_A_UEBERGREIFEND"),
+    (re.compile(r"gruppe(n)?\s*b\b", re.IGNORECASE), "GRUPPEN_B"),
+    (re.compile(r"einfacher\s*dienst", re.IGNORECASE), "EINFACHER_DIENST"),
+    (re.compile(r"mittlerer\s*dienst", re.IGNORECASE), "MITTLERER_DIENST"),
+    (re.compile(r"gehobener\s*dienst", re.IGNORECASE), "GEHOBENER_DIENST"),
+    (re.compile(r"höherer\s*dienst|hoeherer\s*dienst", re.IGNORECASE), "HOEHERER_DIENST"),
+]
+
+
+def normalize_laufbahngruppe(text):
+    """Bildet job-seitigen Freitext (z.B. 'gehobener Dienst BaWü',
+    '2. Einstiegsamt (der 2. Laufbahngruppe)') auf den Enum-Wert der
+    Query-Metadaten ab, oder None bei unbekannten Varianten."""
+    if not text:
+        return None
+    for pattern, enum_value in _LAUFBAHNGRUPPE_RULES:
+        if pattern.search(text):
+            return enum_value
+    return None
+
+
+def besoldung_rank(code):
+    """Extrahiert die Zahl aus einem Besoldungscode ('A13H' -> 13) für
+    Bereichsvergleiche. Der Buchstaben-Suffix (H = Hauptamt o.ä.) wird für
+    den Vergleich ignoriert, da er keine strikte Ordnung zur Basis-Stufe hat."""
+    if not code:
+        return None
+    m = re.search(r"(\d+)", str(code))
+    return int(m.group(1)) if m else None
+
+
+def get_job_constraints(rec):
+    """Extrahiert die Job-seitigen Felder, die den strukturierten
+    Metadaten aus den Log-Queries entsprechen. Feldpfade wurden anhand von
+    output_v1.json (echter Interamt-Job-Export) verifiziert:
+    - dienstverhaeltnise[].type (nicht 'dienstverhaeltnisse')
+    - dienstverhaeltnise[].laufbahngruppe / besoldungVon / besoldungBis
+      (verschachtelt, nicht top-level!)
+    - beschaeftigungsdauer, teilzeitVollzeit: top-level, wie erwartet
+    - datumVeroeffentlicht: top-level (nicht 'veroeffentlichtAm'/-'ungsdatum')
+    - einsatzorte[0].latitude/longitude (nicht 'breitengrad'/'laengengrad')
+
+    Bekannte Datenlücke: es gibt KEIN Feld für die Arbeitsform/Homeoffice
+    (HYBRID/HOME_OFFICE/VOR_ORT) im Job-Export - das 'workplace'-Metadatum
+    aus den Queries kann daher nie gematcht werden."""
+    dv_list = rec.get("dienstverhaeltnise") or rec.get("dienstverhaeltnisse") or []
+    dv_types = set()
+    laufbahngruppen_raw = set()
+    besoldung_von, besoldung_bis = [], []
+    if isinstance(dv_list, list):
+        for dv in dv_list:
+            if not isinstance(dv, dict):
+                continue
+            if dv.get("type"):
+                dv_types.add(str(dv["type"]).strip().upper())
+            if dv.get("laufbahngruppe"):
+                laufbahngruppen_raw.add(str(dv["laufbahngruppe"]).strip())
+            von_rank = besoldung_rank(dv.get("besoldungVon"))
+            bis_rank = besoldung_rank(dv.get("besoldungBis"))
+            if von_rank is not None or bis_rank is not None:
+                besoldung_von.append(von_rank if von_rank is not None else bis_rank)
+                besoldung_bis.append(bis_rank if bis_rank is not None else von_rank)
+
+    laufbahngruppen = {normalize_laufbahngruppe(t) for t in laufbahngruppen_raw}
+    laufbahngruppen.discard(None)
+
+    teilzeit = _first_present(rec, "teilzeitVollzeit", "arbeitszeit", "teilzeit")
+    teilzeit = str(teilzeit).strip().upper() if teilzeit else None
+
+    dauer = _first_present(rec, "beschaeftigungsdauer")
+    dauer = str(dauer).strip().upper() if dauer else None
+
+    # Arbeitsform/Homeoffice: es gibt kein entsprechendes Feld im Job-Export
+    # (siehe Docstring) - bleibt bewusst leer statt weiter zu raten.
+    workplace = None
+
+    veroeff = _first_present(rec, "datumVeroeffentlicht", "veroeffentlichtAm", "datumVeroeffentlichung")
+
+    lat = lon = None
+    einsatzorte = rec.get("einsatzorte") or []
+    if einsatzorte and isinstance(einsatzorte[0], dict):
+        first = einsatzorte[0]
+        lat_raw = _first_present(first, "latitude", "breitengrad", "lat")
+        lon_raw = _first_present(first, "longitude", "laengengrad", "lon")
+        try:
+            lat = float(lat_raw) if lat_raw is not None else None
+            lon = float(lon_raw) if lon_raw is not None else None
+        except (TypeError, ValueError):
+            lat, lon = None, None
+
+    return {
+        "dienstverhaeltnis_types": dv_types,
+        "teilzeit": teilzeit,
+        "beschaeftigungsdauer": dauer,
+        "laufbahngruppe": laufbahngruppen,
+        "besoldung_von": besoldung_von,
+        "besoldung_bis": besoldung_bis,
+        "workplace": workplace,
+        "veroeffentlicht_am": veroeff,
+        "lat": lat,
+        "lon": lon,
+    }
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    dlat = radians(lat2 - lat1)
+    dlon = radians(lon2 - lon1)
+    a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    return 2 * r * atan2(sqrt(a), sqrt(1 - a))
+
+
+_PLZ_LATLON_CACHE = {}
+
+
+def plz_to_latlon(plz):
+    """Geokodiert die Herkunfts-PLZ einer Suche (nicht die Jobs selbst -
+    das sind bei ~1000 distinkten PLZ aus den Log-Queries wenige Lookups,
+    anders als die frühere zu langsame Job-Geokodierung per pgeocode)."""
+    if not plz:
+        return None, None
+    if plz in _PLZ_LATLON_CACHE:
+        return _PLZ_LATLON_CACHE[plz]
+    result = (None, None)
+    if _NOMINATIM is not None:
+        row = _NOMINATIM.query_postal_code(plz)
+        lat, lon = row.latitude, row.longitude
+        if lat == lat and lon == lon:  # NaN-Check
+            result = (lat, lon)
+    _PLZ_LATLON_CACHE[plz] = result
+    return result
+
+
+WORK_TIME_COMPATIBLE = {
+    "VOLLZEIT": {"VOLLZEIT", "BEIDES_MOEGLICH"},
+    "TEILZEIT": {"TEILZEIT", "BEIDES_MOEGLICH"},
+    "BEIDES_MOEGLICH": {"VOLLZEIT", "TEILZEIT", "BEIDES_MOEGLICH"},
+}
+
+
+def check_metadata_constraints(metadata, constraints):
+    """Prüft die strukturierten Query-Metadaten gegen die Job-seitigen
+    Constraint-Felder. Gibt (hard_violation, soft_bonus) zurück.
+
+    HARTE Filter (score wird auf 0 gesetzt) nur für Felder, bei denen Query-
+    und Job-Seite (ggf. über eine explizite Mapping-Tabelle) dasselbe
+    Vokabular abdecken und verifiziert wurden: dienstverhaeltnisse (über
+    EMPLOYMENT_TYPE_MAP, da Job-Seite ANGESTELLTER/... statt ARBEITNEHMER/...
+    nutzt), beschaeftigungsdauer, teilzeit, published_since. Alles andere
+    (Laufbahngruppe, Besoldung, Fachrichtung/specialization, Geo-Radius)
+    fließt nur als weicher Bonus ein."""
+    if not metadata:
+        return False, 0.0
+
+    soft_bonus = 0.0
+
+    employment_type = metadata.get("employment_type")
+    if employment_type and constraints["dienstverhaeltnis_types"]:
+        wanted_job_types = set()
+        for p in str(employment_type).split("|"):
+            wanted_job_types |= EMPLOYMENT_TYPE_MAP.get(p.strip().upper(), {p.strip().upper()})
+        if wanted_job_types and not (wanted_job_types & constraints["dienstverhaeltnis_types"]):
+            return True, 0.0
+
+    contract_duration = metadata.get("contract_duration")
+    if contract_duration and constraints["beschaeftigungsdauer"]:
+        wanted = str(contract_duration).strip().upper()
+        # Nur bei eindeutigem Gegensatz hart ausschließen; "befristet mit
+        # Übernahmeoption" ist für beide Seiten ein Grenzfall.
+        if {wanted, constraints["beschaeftigungsdauer"]} == {"UNBEFRISTET", "BEFRISTET"}:
+            return True, 0.0
+
+    work_time = metadata.get("work_time")
+    if work_time and constraints["teilzeit"]:
+        compatible = WORK_TIME_COMPATIBLE.get(work_time, {work_time})
+        if constraints["teilzeit"] not in compatible:
+            return True, 0.0
+
+    # Jobs, die vor dem "veröffentlicht seit"-Datum der Suche live gingen,
+    # wären in der echten Suche nie erschienen. '2000-01-01' ist der
+    # Default-Wert des Filters (= kein Filter aktiv), siehe
+    # extract_queries_from_log.py's build_text().
+    published_since = metadata.get("published_since")
+    if published_since and published_since != "2000-01-01" and constraints["veroeffentlicht_am"]:
+        if constraints["veroeffentlicht_am"] < published_since:
+            return True, 0.0
+
+    career_group = metadata.get("career_group")
+    if career_group and constraints["laufbahngruppe"]:
+        if career_group.strip().upper() in constraints["laufbahngruppe"]:
+            soft_bonus += 0.5
+
+    for key in ("salary_min", "salary_max"):
+        wanted_rank = besoldung_rank(metadata.get(key))
+        if wanted_rank is not None and constraints["besoldung_von"]:
+            # weicher Bonus, wenn die gewünschte Stufe in die Spanne
+            # irgendeines Dienstverhältnisses des Jobs fällt
+            for von, bis in zip(constraints["besoldung_von"], constraints["besoldung_bis"]):
+                lo, hi = (von, bis) if von <= bis else (bis, von)
+                if lo <= wanted_rank <= hi:
+                    soft_bonus += 0.3
+                    break
+
+    workplace = metadata.get("workplace")
+    if workplace and constraints["workplace"]:
+        wanted = {p.strip().upper() for p in str(workplace).split("|") if p.strip()}
+        if constraints["workplace"] in wanted:
+            soft_bonus += 0.3
+
+    specialization = metadata.get("specialization")
+    if specialization:
+        wanted_terms = {
+            p.strip().lower() for p in re.split(r"[|_]", specialization)
+            if len(p.strip()) > 2 and p.strip().lower() not in STOPWORDS
+        }
+        job_text = f"{constraints.get('fachrichtung_text', '')}".lower()
+        if wanted_terms and job_text and any(t in job_text for t in wanted_terms):
+            soft_bonus += 0.3
+
+    plz = metadata.get("postal_code")
+    radius_str = metadata.get("radius")
+    if plz and radius_str and constraints["lat"] is not None and constraints["lon"] is not None:
+        try:
+            radius_km = float(str(radius_str).rstrip("km"))
+        except ValueError:
+            radius_km = None
+        if radius_km is not None:
+            qlat, qlon = plz_to_latlon(plz)
+            if qlat is not None:
+                dist = haversine_km(qlat, qlon, constraints["lat"], constraints["lon"])
+                if dist <= radius_km:
+                    soft_bonus += 0.5
+
+    return False, soft_bonus
+
+
 STOPWORDS = {
     "ich", "suche", "nach", "der", "die", "das", "und", "oder", "mit", "für", "von", "im",
     "in", "am", "zu", "zum", "zur", "auf", "bei", "als", "einer", "eine", "einen", "einem",
@@ -119,10 +405,18 @@ def build_idf(processed):
     return {token: math.log((n_docs + 1) / (freq + 1)) + 1.0 for token, freq in doc_freq.items()}
 
 
-def score_job(query_tokens, job, idf):
+def score_job(query_tokens, job, idf, metadata=None):
     """Score basiert auf dem IDF-gewichteten Anteil der Query, der im Job
     gefunden wird (Coverage), statt auf absoluten Overlap-Zählungen – so
-    werden kurze und lange Queries konsistent bewertet."""
+    werden kurze und lange Queries konsistent bewertet.
+
+    Wenn `metadata` übergeben wird (strukturierte Felder aus dem neuen
+    Query-Format, z.B. employment_type/contract_duration/work_time/PLZ+
+    Radius), wird der Text-Score zusätzlich gegen diese Constraints geprüft:
+    ein harter Widerspruch (z.B. Query verlangt befristet, Job ist
+    unbefristet) setzt den Score auf 0, ein weiches Match (Ort im Radius,
+    passende Laufbahngruppe/Arbeitsform/Fachrichtung) hebt den Score um bis
+    zu einen Punkt an."""
     query_set = set(query_tokens)
     if not query_set:
         return 0, 0.0
@@ -155,6 +449,13 @@ def score_job(query_tokens, job, idf):
         score = 2
     else:
         score = 1
+
+    if metadata is not None:
+        hard_violation, soft_bonus = check_metadata_constraints(metadata, job["constraints"])
+        if hard_violation:
+            return 0, 0.0
+        if soft_bonus >= 0.5:
+            score = min(3, score + 1)
 
     return score, coverage
 
@@ -194,14 +495,37 @@ def main():
     print(f"Stellen geladen: {len(records)}")
 
     processed = []
+    field_coverage = {
+        "dienstverhaeltnis_types": 0, "teilzeit": 0, "beschaeftigungsdauer": 0,
+        "laufbahngruppe (normalisiert)": 0, "besoldung": 0, "veroeffentlicht_am": 0, "lat_lon": 0,
+    }
     for idx, rec in enumerate(records):
         title = get_str(rec, "stellenbezeichnung")
         description = strip_html(get_str(rec, "stellenbeschreibung"))
         fachrichtung = get_str(rec, "fachrichtung")
+        aufgaben = ", ".join(get_list(rec, "aufgabenbereich"))
         ort, bl = get_ort(rec)
         text = build_job_text(rec)
         title_tokens = tokenize(title)
         body_tokens = tokenize(f"{title} {description} {fachrichtung} {ort} {bl}")
+
+        constraints = get_job_constraints(rec)
+        constraints["fachrichtung_text"] = f"{fachrichtung} {aufgaben}"
+        if constraints["dienstverhaeltnis_types"]:
+            field_coverage["dienstverhaeltnis_types"] += 1
+        if constraints["teilzeit"]:
+            field_coverage["teilzeit"] += 1
+        if constraints["beschaeftigungsdauer"]:
+            field_coverage["beschaeftigungsdauer"] += 1
+        if constraints["laufbahngruppe"]:
+            field_coverage["laufbahngruppe (normalisiert)"] += 1
+        if constraints["besoldung_von"]:
+            field_coverage["besoldung"] += 1
+        if constraints["veroeffentlicht_am"]:
+            field_coverage["veroeffentlicht_am"] += 1
+        if constraints["lat"] is not None:
+            field_coverage["lat_lon"] += 1
+
         processed.append({
             "_id": f"job_{idx}",
             "title": title,
@@ -210,10 +534,20 @@ def main():
             "bundesland": bl,
             "title_tokens": title_tokens,
             "body_tokens": body_tokens,
+            "constraints": constraints,
         })
+
+    if processed:
+        print("Feld-Abdeckung im Corpus (zur Verifikation der Feldnamen für "
+              "Metadaten-Constraints, siehe get_job_constraints()). 'workplace' "
+              "(Arbeitsform/Homeoffice) fehlt bewusst - kein solches Feld im Job-Export:")
+        for key, count in field_coverage.items():
+            pct = 100 * count / len(processed)
+            print(f"  {key}: {count}/{len(processed)} ({pct:.1f}%)")
 
     print("Lade Queries...")
     queries = {}
+    query_metadata = {}
     with open(queries_path, "r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, 1):
             line = line.strip()
@@ -228,11 +562,16 @@ def main():
             qid = str(rec["_id"])
             clean_text = normalize_text(rec["text"])
             queries[qid] = clean_text
+            # Neues Query-Format liefert strukturierte Metadaten direkt mit
+            # (statt sie aus dem pseudo-natürlichsprachlichen Text zu parsen);
+            # ältere Query-Dateien ohne 'metadata'-Feld bleiben abwärtskompatibel.
+            query_metadata[qid] = rec.get("metadata") or {}
 
     if not queries:
         sys.exit(f"FEHLER: Keine Queries gefunden in {queries_path}")
 
-    print(f"Queries geladen: {len(queries)}")
+    n_with_metadata = sum(1 for m in query_metadata.values() if m)
+    print(f"Queries geladen: {len(queries)} (davon {n_with_metadata} mit strukturierten Metadaten)")
 
     with open(output_dir / "corpus.jsonl", "w", encoding="utf-8") as f:
         for job in processed:
@@ -246,17 +585,18 @@ def main():
 
     with open(output_dir / "queries.jsonl", "w", encoding="utf-8") as f:
         for qid, text in queries.items():
-            f.write(json.dumps({"_id": qid, "text": text}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"_id": qid, "text": text, "metadata": query_metadata[qid]}, ensure_ascii=False) + "\n")
 
     idf = build_idf(processed)
 
     qrels = []
     for qid, query_text in queries.items():
         query_tokens = tokenize(query_text)
+        metadata = query_metadata.get(qid)
 
         scored_all = []
         for job in processed:
-            score, coverage = score_job(query_tokens, job, idf)
+            score, coverage = score_job(query_tokens, job, idf, metadata)
             if score > 0:
                 scored_all.append((job["_id"], score, coverage))
 
