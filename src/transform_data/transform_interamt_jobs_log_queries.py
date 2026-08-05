@@ -13,6 +13,34 @@ try:
 except ImportError:
     _NOMINATIM = None
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
+
+def progress(iterable, total=None, desc=""):
+    """Fortschrittsanzeige für die grossen Verarbeitungsschleifen (Corpus-
+    Aufbau, Qrels-Berechnung über alle Queries). Nutzt tqdm falls verfügbar
+    (Balken + ETA), sonst einen simplen Fallback, der alle 5% eine Zeile auf
+    stderr ausgibt - damit läuft das Skript auch ohne die Extra-Abhängigkeit."""
+    if tqdm is not None:
+        yield from tqdm(iterable, total=total, desc=desc, unit="it")
+        return
+
+    if total is None:
+        try:
+            total = len(iterable)
+        except TypeError:
+            total = None
+
+    step = max(1, (total // 20)) if total else None
+    for i, item in enumerate(iterable, 1):
+        yield item
+        if total and (i % step == 0 or i == total):
+            pct = 100 * i / total
+            print(f"  {desc}: {i}/{total} ({pct:.0f}%)", file=sys.stderr)
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -405,10 +433,27 @@ def build_idf(processed):
     return {token: math.log((n_docs + 1) / (freq + 1)) + 1.0 for token, freq in doc_freq.items()}
 
 
+# Ein Treffer im Titel ist deutlich stärkere Evidenz für Relevanz als ein
+# Treffer, der nur im Freitext (Beschreibung/Fachrichtung/Aufgabenbereich)
+# auftaucht - dort reicht oft generisches Boilerplate ("Digitalisierung, KI,
+# Nachhaltigkeit ...") aus, um einen Query-Term zu matchen, ohne dass die
+# Stelle inhaltlich etwas damit zu tun hat. Frueher wurde title_tokens als
+# Teilmenge von body_tokens behandelt, sodass ein Ein-Wort-Treffer irgendwo
+# im Freitext die IDF-Coverage automatisch auf 1.0 trieb (matched ==
+# query_set) und selbst bei Ein-Wort-Queries wie "KI"/"Leitung" score=3
+# erzeugte, unabhaengig vom Kontext.
+FIELD_WEIGHTS = {
+    "title": 1.0,
+    "body": 0.35,
+}
+
+
 def score_job(query_tokens, job, idf, metadata=None):
-    """Score basiert auf dem IDF-gewichteten Anteil der Query, der im Job
-    gefunden wird (Coverage), statt auf absoluten Overlap-Zählungen – so
-    werden kurze und lange Queries konsistent bewertet.
+    """Score basiert auf dem IDF-gewichteten, nach Titel/Freitext
+    gewichteten Anteil der Query, der im Job gefunden wird (Coverage),
+    statt auf absoluten Overlap-Zählungen – so werden kurze und lange
+    Queries konsistent bewertet, und ein reiner Freitext-Treffer kann
+    coverage=1.0 nicht mehr im Alleingang erreichen.
 
     Wenn `metadata` übergeben wird (strukturierte Felder aus dem neuen
     Query-Format, z.B. employment_type/contract_duration/work_time/PLZ+
@@ -422,30 +467,41 @@ def score_job(query_tokens, job, idf, metadata=None):
         return 0, 0.0
 
     title_set = set(job["title_tokens"])
-    job_set = title_set | set(job["body_tokens"])
-    matched = query_set & job_set
+    # body_tokens enthält den Titel bereits mit (siehe build_job_text), daher
+    # hier explizit die Freitext-only-Menge bilden statt title_set als
+    # Teilmenge zu behandeln - sonst würde jeder Titel-Treffer doppelt und
+    # jeder Freitext-Treffer mit dem vollen Titel-Gewicht gezählt.
+    body_only_set = set(job["body_tokens"]) - title_set
+
+    matched_title = query_set & title_set
+    matched_body = query_set & body_only_set
+    matched = matched_title | matched_body
     if not matched:
         return 0, 0.0
 
     # Bei Mehrwort-Queries muss die Mehrheit der distinkten Query-Begriffe
-    # im Job auftauchen. Ohne dieses Count-Kriterium reicht ein einzelner
-    # hochgewichteter Token (z.B. ein Ortsname oder eine generische
-    # Bildungsfloskel wie "Masterabschluss"), um die IDF-Coverage-Schwellen
-    # unten allein zu erreichen – obwohl der eigentliche fachliche Begriff
-    # der Query ("Techniker", "Biologie", ...) gar nicht im Job vorkommt.
+    # im Job auftauchen (unabhängig davon, wo). Ohne dieses Count-Kriterium
+    # reicht ein einzelner hochgewichteter Token (z.B. ein Ortsname oder
+    # eine generische Bildungsfloskel wie "Masterabschluss"), um die
+    # Coverage-Schwellen unten allein zu erreichen – obwohl der eigentliche
+    # fachliche Begriff der Query ("Techniker", "Biologie", ...) gar nicht
+    # im Job vorkommt.
     if len(query_set) > 1 and len(matched) / len(query_set) <= 0.5:
         return 0, 0.0
 
     query_weight = sum(idf.get(t, 1.0) for t in query_set)
-    matched_weight = sum(idf.get(t, 1.0) for t in matched)
-    coverage = matched_weight / query_weight if query_weight else 0.0
+    if query_weight <= 0:
+        return 0, 0.0
 
-    title_matched = query_set & title_set
-    title_coverage = len(title_matched) / len(query_set)
+    weighted_matched = (
+        FIELD_WEIGHTS["title"] * sum(idf.get(t, 1.0) for t in matched_title)
+        + FIELD_WEIGHTS["body"] * sum(idf.get(t, 1.0) for t in matched_body)
+    )
+    coverage = weighted_matched / query_weight
 
-    if coverage >= 0.75 or title_coverage >= 0.6:
+    if coverage >= 0.75:
         score = 3
-    elif coverage >= 0.4 or title_matched:
+    elif coverage >= 0.4:
         score = 2
     else:
         score = 1
@@ -499,7 +555,7 @@ def main():
         "dienstverhaeltnis_types": 0, "teilzeit": 0, "beschaeftigungsdauer": 0,
         "laufbahngruppe (normalisiert)": 0, "besoldung": 0, "veroeffentlicht_am": 0, "lat_lon": 0,
     }
-    for idx, rec in enumerate(records):
+    for idx, rec in progress(list(enumerate(records)), total=len(records), desc="Corpus aufbauen"):
         title = get_str(rec, "stellenbezeichnung")
         description = strip_html(get_str(rec, "stellenbeschreibung"))
         fachrichtung = get_str(rec, "fachrichtung")
@@ -590,7 +646,7 @@ def main():
     idf = build_idf(processed)
 
     qrels = []
-    for qid, query_text in queries.items():
+    for qid, query_text in progress(list(queries.items()), total=len(queries), desc="Qrels berechnen"):
         query_tokens = tokenize(query_text)
         metadata = query_metadata.get(qid)
 

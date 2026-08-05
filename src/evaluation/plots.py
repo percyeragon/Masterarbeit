@@ -247,6 +247,68 @@ def plot_metrics(df, save_path="results/plots/results_grouped.png", sort_by=None
 
     print(f"[OK] Saved grouped bar chart to {save_path}")
 
+def plot_metrics_heatmap(
+    df,
+    save_path="results/plots/metrics_heatmap.png",
+    k=10,
+    sort_by=None,
+    annotate=None,
+    max_annot_rows=35,
+):
+    """Heatmap: alle Modell-Tags (Zeilen) x die fünf Standardmetriken (Spalten)
+    für einen gegebenen k-Wert. Zeigt im Gegensatz zu plot_metrics() nicht nur
+    Top-N, sondern alle Konfigurationen aus der grid_summary.csv, sortiert
+    nach `sort_by` (Standard: nDCG@k).
+
+    `annotate=None` (Standard) schaltet die Zahlenwerte pro Zelle automatisch
+    ab, sobald mehr als `max_annot_rows` Modelle geplottet werden, weil die
+    Schrift sonst unleserlich wird. Explizit True/False erzwingt das Verhalten.
+    """
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    metrics = build_metrics(k)
+    missing = [col for col in metrics if col not in df.columns]
+    if missing:
+        raise ValueError(f"Missing metric columns for heatmap: {missing}")
+
+    if sort_by is None:
+        sort_by = f"nDCG@{k}"
+
+    data = df.sort_values(by=sort_by, ascending=False).reset_index(drop=True)
+    matrix = data.set_index("model")[metrics]
+
+    if annotate is None:
+        annotate = len(matrix) <= max_annot_rows
+
+    fig_height = max(4.0, 0.32 * len(matrix) + 1.8)
+    plt.figure(figsize=(9, fig_height))
+
+    ax = sns.heatmap(
+        matrix,
+        annot=annotate,
+        fmt=".3f",
+        annot_kws={"size": 7.5},
+        cmap="viridis",
+        linewidths=0.4,
+        linecolor="white",
+        cbar_kws={"label": "Score"},
+    )
+    ax.set_xlabel("")
+    ax.set_ylabel("")
+    ax.tick_params(axis="y", labelsize=8)
+    ax.set_title(
+        f"Metrik-Heatmap aller Konfigurationen (k={k}, sortiert nach {sort_by})",
+        loc="left",
+        pad=14,
+    )
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"[OK] Saved metrics heatmap to {save_path}")
+
 
 def plot_base_model_comparison(
     df,
@@ -536,6 +598,12 @@ def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
         save_path=str(output_path / f"preprocessing_gain_k{k}.png"),
         k=k,
         model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
+    )
+
+    plot_metrics_heatmap(
+        df,
+        save_path=str(output_path / f"metrics_heatmap_k{k}.png"),
+        k=k,
     )
 
     print(f"[OK] Clean plot generated in {output_path}")
