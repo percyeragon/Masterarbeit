@@ -23,7 +23,7 @@ SIZE ?= full
 
 # Qrels-Split defaults (Train/Test für XGB-Training)
 TEST_FRAC ?= 0.3
-SEED ?= 13
+SEED ?= 17
 
 # Component-test defaults
 DATASET ?= natural
@@ -122,6 +122,11 @@ transform-log-queries:
 		--queries $(QUERIES_RAW) \
 		--output $(DATA_DIR)/jobs_interamt_log_queries \
 		--size $(SIZE)
+	$(PYTHON) -m $(SPLIT_QRELS_SCRIPT) \
+		--dataset $(DATA_DIR)/jobs_interamt_log_queries \
+		--test-frac $(TEST_FRAC) \
+		--seed $(SEED)
+
 
 # =====================================================
 # QUERIES AUS PRODUKTIONS-LOG EXTRAHIEREN

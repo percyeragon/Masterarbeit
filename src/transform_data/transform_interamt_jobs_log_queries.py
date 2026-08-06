@@ -18,6 +18,18 @@ try:
 except ImportError:
     tqdm = None
 
+try:
+    from nltk.stem.snowball import SnowballStemmer
+    _STEMMER = SnowballStemmer("german")
+except ImportError:
+    _STEMMER = None
+    print(
+        "WARNUNG: nltk nicht installiert - Matching läuft ohne Stemming "
+        "(z.B. 'soziologisch' matcht dann NICHT auf 'Soziologe'). "
+        "Für Stemming: pip install nltk --break-system-packages",
+        file=sys.stderr,
+    )
+
 
 def progress(iterable, total=None, desc=""):
     """Fortschrittsanzeige für die grossen Verarbeitungsschleifen (Corpus-
@@ -89,8 +101,20 @@ def normalize_text(text):
 
 
 def tokenize(text):
+    """Tokenisiert und stemmt mit dem deutschen Snowball-Stemmer (rein
+    Suffix-basiert, keine echte Lemmatisierung). Grund: reines Exact-Match
+    verpasst Wortform-Varianten wie 'soziologisch' (Query) vs. 'Soziologe'
+    (Job) komplett - das Snowball-Stemming faengt einen Teil dieser Faelle
+    ab (siehe Beispiele oben in der Analyse), aber nicht alle (z.B. Ablaut
+    wie 'Leitung'/'leiten' oder Komposita wie 'Architekt'/'Architektur'
+    bleiben ungematcht, dafuer braeuchte es einen echten Lemmatizer).
+    Ohne installiertes nltk faellt die Funktion auf reines Exact-Match
+    zurueck (siehe _STEMMER-Fallback oben)."""
     tokens = re.findall(r"[a-zäöüß]{2,}", (text or "").lower())
-    return [t for t in tokens if t not in STOPWORDS]
+    tokens = [t for t in tokens if t not in STOPWORDS]
+    if _STEMMER is not None:
+        tokens = [_STEMMER.stem(t) for t in tokens]
+    return tokens
 
 
 def get_str(rec, key):
