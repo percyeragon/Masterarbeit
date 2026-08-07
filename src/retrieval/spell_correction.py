@@ -108,12 +108,16 @@ class SpellCorrector:
         if not query or not query.strip():
             return query, False
 
-        suggestions = self._sym_spell.lookup_compound(
-            query,
-            max_edit_distance=max_edit_distance,
-            ignore_non_words=True,
-            transfer_casing=True,
-        )
+        try:
+            suggestions = self._sym_spell.lookup_compound(
+                query,
+                max_edit_distance=max_edit_distance,
+                ignore_non_words=True,
+                transfer_casing=True,
+            )
+        except IndexError:
+            logger.warning("Spell correction skipped for unsupported query: %r", query)
+            return query, False
         if not suggestions:
             return query, False
 
