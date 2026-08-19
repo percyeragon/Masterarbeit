@@ -26,6 +26,7 @@ from src.retrieval.hybrid_fusion import HybridFusionRetriever
 from src.retrieval.kg_reranker import KGReranker
 from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 from src.retrieval.query_expansion import QueryExpander
+from src.retrieval.query_embedding_cache import QueryEmbeddingCache
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
 
 # --- Query-Preprocessing-Komponenten -------------------------------
@@ -322,6 +323,16 @@ def main():
     parser.add_argument("--candidate-k", type=int, default=50)
     parser.add_argument("--alpha", type=float, default=0.2)
     parser.add_argument(
+        "--kg-max-query-terms",
+        type=int,
+        default=30,
+        help="Begrenzt die Anzahl der pro Query aus dem Term-Graph extrahierten "
+             "Terme (Top-K nach Similarity). Ohne diese Grenze kann die "
+             "KG-Query-Repräsentation bei großem Vokabular mehrere tausend "
+             "Terme umfassen, was KG-Reranking/Retrieval pro Query drastisch "
+             "verlangsamt. 0 oder negativ = unbegrenzt (altes Verhalten).",
+    )
+    parser.add_argument(
         "--use-cached-xgb",
         action="store_true",
         help="Falls gesetzt und XGB_MODEL_PATH existiert, wird das bereits "
@@ -362,6 +373,13 @@ def main():
     print("Initializing Dense Retriever (cache:", DENSE_CACHE_PATH, ")...")
     dense = DenseRetriever(corpus, cache_path=DENSE_CACHE_PATH) if needs_dense else None
 
+    # Dedupliziert Query-Embeddings über Dense- und KG-Pfad hinweg (siehe
+    # QueryEmbeddingCache-Docstring): ohne diesen Cache encodiert eine
+    # Kombination wie "rrf+kg" denselben Query-Text zweimal.
+    query_cache = QueryEmbeddingCache(dense.model) if dense is not None else None
+    if dense is not None:
+        dense.query_cache = query_cache
+
     query_expander = None
     if not args.skip_qe:
         query_expander = QueryExpander(
@@ -384,7 +402,16 @@ def main():
         staged_queries = build_staged_query_sets(pp_steps, queries)
 
     print("Initializing Semantic Skill KG (cache:", SEMANTIC_KG_CACHE_DIR, ")...")
-    kg = SemanticSkillKG(corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
+    # Teilt sich die bereits geladene bge-m3-Instanz mit dem DenseRetriever
+    # (falls vorhanden), statt das (große) Embedding-Modell ein zweites Mal
+    # zu laden.
+    kg = SemanticSkillKG(
+        corpus,
+        cache_dir=str(SEMANTIC_KG_CACHE_DIR),
+        model=dense.model if dense is not None else None,
+        query_cache=query_cache,
+        max_query_terms=args.kg_max_query_terms if args.kg_max_query_terms > 0 else None,
+    )
     kg_reranker = KGReranker(corpus, kg) if not args.skip_kg else None
     ce_reranker = CrossEncoderReranker() if not args.skip_ce else None
 
@@ -460,6 +487,24 @@ def main():
     ce_opts = [False] if (args.skip_ce or ce_reranker is None) else [False, True]
 
     combos = list(itertools.product(args.bases, pp_stage_opts, qe_opts, kg_opts, ce_opts))
+
+    # KG-Query-Terme vorab batched berechnen statt pro Kombination einzeln:
+    # dieselbe kg-Instanz wird über alle bases/ce/k-Werte hinweg wiederverwendet,
+    # der Query-Text hängt aber nur von (pp_stage, qe) ab -- ohne diesen
+    # Vorab-Schritt würde SemanticSkillKG.extract_query_terms() denselben Text
+    # bis zu len(args.bases) * len(ce_opts) * len(args.k) Mal einzeln neu
+    # encodieren (bei log_queries mit 21k Queries der Hauptgrund für die
+    # extrem lange Laufzeit).
+    if kg_reranker is not None and True in kg_opts:
+        text_variants = set()
+        for pp_stage in pp_stage_opts:
+            active = queries if pp_stage == 0 else staged_queries[pp_stage]
+            texts = [q["text"] for q in active.values()]
+            text_variants.update(texts)
+            if query_expander is not None and True in qe_opts:
+                text_variants.update(query_expander.expand(t) for t in texts)
+        print(f"Precomputing KG query terms for {len(text_variants)} distinct query texts...")
+        kg.precompute_query_terms(text_variants)
 
     print(f"\nRunning {len(combos)} combinations x {len(args.k)} k-Werte "
           f"({args.k}) = {len(combos) * len(args.k)} Evaluationsläufe...\n")

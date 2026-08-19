@@ -34,15 +34,32 @@ class KGReranker:
             return 0.0
 
         score = 0.0
+        term_graph = self.kg.term_graph
 
         for qt in query_terms:
-            for dt in doc_terms:
 
-                if qt == dt:
-                    score += 2.0
+            if qt in doc_terms:
+                score += 2.0
 
-                elif dt in self.kg.term_graph.get(qt, {}):
-                    score += self.kg.term_graph[qt][dt]
+            # only walk qt's (bounded) neighbor list instead of every
+            # doc term - term_graph[qt] has ~ann_top_k entries, while
+            # doc_terms (unigrams + bigrams of a full job posting) can run
+            # into the hundreds/thousands, so this avoids an O(query_terms
+            # * doc_terms) scan per candidate.
+            neighbors = term_graph.get(qt)
+            if not neighbors:
+                continue
+
+            if len(neighbors) < len(doc_terms):
+                for dt, sim in neighbors.items():
+                    if dt != qt and dt in doc_terms:
+                        score += sim
+            else:
+                for dt in doc_terms:
+                    if dt != qt:
+                        sim = neighbors.get(dt)
+                        if sim is not None:
+                            score += sim
 
         # normalize
         return min(

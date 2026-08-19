@@ -25,6 +25,11 @@ class DenseRetriever:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = SentenceTransformer("BAAI/bge-m3", device=self.device)
 
+        # Optional shared QueryEmbeddingCache, set by the caller once it
+        # exists (see query_embedding_cache.py), so a query encoded here can
+        # be reused by e.g. the KG reranker instead of re-encoded.
+        self.query_cache = None
+
         self.embeddings = self._load_or_encode_corpus_incremental(cache_path)
         self.dim = self.embeddings.shape[1]
 
@@ -211,7 +216,10 @@ class DenseRetriever:
         return [doc_id for doc_id, _ in self.search_with_scores(query, k)]
 
     def search_with_scores(self, query, k=10):
-        q_emb = self._encode_queries([query])
+        if self.query_cache is not None:
+            q_emb = self.query_cache.get(query).reshape(1, -1)
+        else:
+            q_emb = self._encode_queries([query])
         scores, idx = self.index.search(q_emb, k)
         return [
             (self.doc_ids[i], float(score))

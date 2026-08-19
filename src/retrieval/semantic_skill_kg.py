@@ -33,12 +33,33 @@ class SemanticSkillKG:
         ann_top_k=50,             # neighbors per term to retrieve from the ANN index
         ann_threshold_vocab=8000  # above this vocab size, "auto" switches to faiss if installed
         , cache_dir: Optional[str] = None, force_rebuild: bool = False
+        , model: Optional[SentenceTransformer] = None
+        , query_cache=None
+        , max_query_terms: Optional[int] = 30
     ):
-        self.model = SentenceTransformer(model_name)
+        # Reuse an already-loaded SentenceTransformer (e.g. from a
+        # DenseRetriever on the same corpus) instead of loading a second
+        # copy of the same (large) embedding model. Callers that don't pass
+        # one get the previous standalone-loading behavior.
+        self.model = model if model is not None else SentenceTransformer(model_name)
+
+        # Optional QueryEmbeddingCache shared with e.g. a DenseRetriever, so
+        # a query already encoded there isn't pushed through the model a
+        # second time here.
+        self.query_cache = query_cache
 
         self.sim_threshold_skill = sim_threshold_skill
         self.sim_threshold_query = sim_threshold_query
         self.min_term_len = min_term_len
+
+        # Caps how many terms extract_query_terms()/_terms_from_embedding()
+        # return per query. Without this, "alle Terme >= sim_threshold_query"
+        # can be several thousand for a large vocabulary (gemessen: bis zu
+        # ~5000 Terme bei einem ~1M-Term-Vokabular), was KGReranker/score_job
+        # zu einer O(query_terms * candidates) Python-Schleife macht und pro
+        # Query mehrere Sekunden statt Millisekunden kostet. None = alte,
+        # unbegrenzte Extraktion.
+        self.max_query_terms = max_query_terms
 
         self.ann_backend = ann_backend
         self.ann_top_k = ann_top_k
@@ -57,6 +78,13 @@ class SemanticSkillKG:
 
         self.job_ids = []
         self.job_matrix = None          # (n_jobs, dim)
+
+        # query text -> extracted terms (in-process only, not persisted to
+        # cache_dir). Grid-style eval runs reuse one SemanticSkillKG instance
+        # across many pipeline combinations (bases x pp_stage x qe x ce x k),
+        # so the same query text is re-encoded redundantly many times over
+        # without this.
+        self._query_term_cache = {}
 
         # cache directory (optional)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
@@ -561,8 +589,19 @@ class SemanticSkillKG:
     # 3. QUERY → TERMS
     # -------------------------------------------------
     def extract_query_terms(self, query: str):
-        q_emb = self.model.encode(query, normalize_embeddings=True).astype(np.float32)
+        cached = self._query_term_cache.get(query)
+        if cached is not None:
+            return cached
 
+        if self.query_cache is not None:
+            q_emb = self.query_cache.get(query)
+        else:
+            q_emb = self.model.encode(query, normalize_embeddings=True).astype(np.float32)
+        terms = self._terms_from_embedding(q_emb)
+        self._query_term_cache[query] = terms
+        return terms
+
+    def _terms_from_embedding(self, q_emb):
         if self.term_matrix.shape[0] == 0:
             return []
 
@@ -575,7 +614,30 @@ class SemanticSkillKG:
             reverse=True,
         )
 
+        if self.max_query_terms is not None:
+            scored = scored[: self.max_query_terms]
+
         return [t for t, _ in scored]
+
+    def precompute_query_terms(self, queries, batch_size=256):
+        """Batch-encodes all not-yet-cached query texts in one go instead of
+        one SentenceTransformer forward pass per query. Call this once up
+        front with every query text a caller is about to look up (e.g. all
+        pp/qe variants in a grid run) so extract_query_terms() below just
+        hits the cache."""
+        uncached = sorted({q for q in queries if q not in self._query_term_cache})
+        if not uncached:
+            return
+
+        embs = self.model.encode(
+            uncached,
+            normalize_embeddings=True,
+            batch_size=batch_size,
+            show_progress_bar=True,
+        ).astype(np.float32)
+
+        for query, q_emb in zip(uncached, embs):
+            self._query_term_cache[query] = self._terms_from_embedding(q_emb)
 
     # -------------------------------------------------
     # 4. JOB SCORING (GRAPH + EXACT + SEMANTIC) via set operations
@@ -618,7 +680,10 @@ class SemanticSkillKG:
             return []
 
         query_terms = self.extract_query_terms(query)
-        q_emb = self.model.encode(query, normalize_embeddings=True).astype(np.float32)
+        if self.query_cache is not None:
+            q_emb = self.query_cache.get(query)
+        else:
+            q_emb = self.model.encode(query, normalize_embeddings=True).astype(np.float32)
 
         # batched dense similarity for ALL jobs in one matmul instead of a loop
         dense_scores = self.job_matrix @ q_emb               # (n_jobs,)

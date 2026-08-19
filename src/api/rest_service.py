@@ -92,6 +92,7 @@ from src.retrieval.hybrid_fusion import HybridFusionRetriever
 from src.retrieval.kg_reranker import KGReranker
 from src.retrieval.cross_encoder_reranker import CrossEncoderReranker
 from src.retrieval.query_expansion import QueryExpander
+from src.retrieval.query_embedding_cache import QueryEmbeddingCache
 from src.retrieval.semantic_skill_kg import SemanticSkillKG
 from src.retrieval.xgb_fusion_retriever import XGBFusionRetriever
 from src.retrieval.spell_correction import SpellCorrector
@@ -690,13 +691,28 @@ def build_pipeline_components() -> PipelineComponents:
     # neu/geändert/entfernt sind, und nur diese neu encodieren.
     new_pc.dense = DenseRetriever(new_pc.corpus, cache_path=DENSE_CACHE_PATH)
 
+    # Dedupliziert Query-Embeddings über Dense- und KG-Pfad hinweg: ohne
+    # diesen Cache encodiert eine Anfrage mit z.B. "rrf+kg" denselben
+    # Query-Text zweimal durch das (große) bge-m3-Modell. Lebt an der
+    # PipelineComponents-Instanz, wird also bei jedem /admin/reload frisch
+    # aufgebaut (kein Risiko veralteter Embeddings nach Korpus-Änderung).
+    query_cache = QueryEmbeddingCache(new_pc.dense.model)
+    new_pc.dense.query_cache = query_cache
+
     logger.info("Initialisiere Query Expansion ...")
     new_pc.query_expander = QueryExpander(
         bm25=new_pc.bm25, corpus=new_pc.corpus, doc_ids=new_pc.bm25.doc_ids
     )
 
     logger.info("Initialisiere KG Reranker ...")
-    kg = SemanticSkillKG(new_pc.corpus, cache_dir=str(SEMANTIC_KG_CACHE_DIR))
+    # Teilt sich die bereits geladene bge-m3-Instanz mit dem DenseRetriever,
+    # statt das (große) Embedding-Modell ein zweites Mal zu laden.
+    kg = SemanticSkillKG(
+        new_pc.corpus,
+        cache_dir=str(SEMANTIC_KG_CACHE_DIR),
+        model=new_pc.dense.model,
+        query_cache=query_cache,
+    )
     new_pc.kg_reranker = KGReranker(new_pc.corpus, kg)
 
     logger.info("Initialisiere Cross-Encoder Reranker ...")

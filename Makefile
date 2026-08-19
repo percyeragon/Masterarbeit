@@ -183,7 +183,7 @@ component:
 grid:
 	$(PYTHON) -m $(RUN_GRID_SCRIPT) \
 		--dataset $(DATA_DIR)/jobs_interamt_$(DATASET) \
-		$(BASES_FLAG) $(SKIPPP_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG)
+		$(BASES_FLAG) $(SKIPPP_FLAG) $(SKIPQE_FLAG) $(SKIPKG_FLAG) $(SKIPCE_FLAG) $(NORM_FLAG) $(K_FLAG) $(CANDK_FLAG) $(ALPHA_FLAG) --use-cached-xgb
 
 # =====================================================
 # PLOTS ONLY (aus vorhandenen Grid-Ergebnissen, ohne Retrieval)
