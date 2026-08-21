@@ -156,6 +156,7 @@ class ComponentPipeline:
         kg_reranker=None,
         ce_reranker=None,
         candidate_k=50,
+        ce_candidate_k=20,
         normalize_before_kg=False,
     ):
         self.scorer = scorer
@@ -164,6 +165,10 @@ class ComponentPipeline:
         self.kg = kg_reranker
         self.ce = ce_reranker
         self.candidate_k = candidate_k
+        # Eigener, kleinerer Kandidaten-Pool fürs CE-Reranking: candidate_k
+        # dient dem Recall-Funnel vor KG (braucht mehr Breite), CE profitiert
+        # kaum davon, weit hinten liegende Kandidaten noch zu scoren.
+        self.ce_candidate_k = ce_candidate_k
         self.normalize_before_kg = normalize_before_kg
 
     @property
@@ -202,7 +207,10 @@ class ComponentPipeline:
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
         if self.ce:
-            candidates = [doc for doc, _ in ranked[: self.candidate_k]]
+            # min. so viele Kandidaten wie angefragte k, sonst könnte top_k=k
+            # nicht erfüllt werden.
+            ce_k = max(self.ce_candidate_k, k)
+            candidates = [doc for doc, _ in ranked[:ce_k]]
             ce_results = self.ce.rerank(
                 query=q,
                 corpus=self.corpus,

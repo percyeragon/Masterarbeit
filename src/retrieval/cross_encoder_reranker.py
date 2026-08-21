@@ -7,7 +7,7 @@ class CrossEncoderReranker:
     def __init__(
         self,
         model_name="BAAI/bge-reranker-v2-m3",
-        max_length=256,
+        max_length=192,
         batch_size=64,
         use_fp16=True,
     ):

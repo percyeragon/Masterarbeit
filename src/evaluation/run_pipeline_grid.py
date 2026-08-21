@@ -506,6 +506,18 @@ def main():
         print(f"Precomputing KG query terms for {len(text_variants)} distinct query texts...")
         kg.precompute_query_terms(text_variants)
 
+    # Stufen-Übersicht einmal vorab ausgeben, damit vor dem eigentlichen
+    # Lauf klar ist, welche Preprocessing-Schritte pro Stufe kumulativ
+    # aktiv sind (Stufe n enthält immer Stufe 1..n-1 + den n-ten Schritt,
+    # nicht nur den n-ten Schritt isoliert).
+    if pp_stage_opts != [0]:
+        print("Preprocessing-Stufen (kumulativ):")
+        for stage in pp_stage_opts:
+            active_steps = PP_STEP_ORDER[:stage]
+            steps_str = " + ".join(active_steps) if active_steps else "(keine)"
+            print(f"  Stufe {stage} [{PP_STAGE_LABELS[stage]}]: {steps_str}")
+        print()
+
     print(f"\nRunning {len(combos)} combinations x {len(args.k)} k-Werte "
           f"({args.k}) = {len(combos) * len(args.k)} Evaluationsläufe...\n")
 
@@ -535,7 +547,13 @@ def main():
         )
 
         tag = pipeline.name + (f"+pp_{pp_stage_label}" if pp_stage > 0 else "")
-        print("->", tag)
+
+        # Log zeigt explizit die kumulative Schrittliste dieser Stufe, nicht
+        # nur den zuletzt hinzugekommenen Schritt (pp_stage_label allein
+        # suggeriert fälschlich, dass nur dieser eine Schritt aktiv wäre).
+        active_steps = PP_STEP_ORDER[:pp_stage]
+        pp_info = f", pp_steps={active_steps}" if active_steps else ""
+        print(f"-> {tag}  [pp_stage={pp_stage}{pp_info}]")
 
         row = {
             "model": tag,
