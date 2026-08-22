@@ -17,6 +17,7 @@ RUN_PIPELINE_SCRIPT := src.evaluation.run_pipeline_experiment
 RUN_GRID_SCRIPT := src.evaluation.run_pipeline_grid
 PLOT_GRID_SCRIPT := src.evaluation.plot_grid_results
 QREL_EVAL_SCRIPT := src.evaluation.qrel_eval
+SIGNIFICANCE_SCRIPT := src.evaluation.significance_test
 
 # Default dataset sizes
 SIZE ?= full
@@ -62,7 +63,7 @@ SKIPCE_FLAG := $(if $(SKIP_CE),--skip-ce,)
 # =====================================================
 # HELP
 # =====================================================
-.PHONY: help setup transform-mixed transform-expert transform-log-queries natural keyword mixed component grid split-qrels serve train-xgb plots clean extract-queries-from-log
+.PHONY: help setup transform-mixed transform-expert transform-log-queries natural keyword mixed component grid split-qrels serve train-xgb plots significance-test clean extract-queries-from-log
 
 help:
 	@echo "Targets:"
@@ -199,6 +200,20 @@ grid:
 plots:
 	$(PYTHON) -m $(PLOT_GRID_SCRIPT) \
 		--results-dir $(RESULTS_DIR)
+
+# =====================================================
+# BOOTSTRAP-SIGNIFIKANZTESTS + WIN/LOSS PRO QUERY (ggü. BM25-Baseline)
+# =====================================================
+# Liest grid_summary.csv + die per-Query-JSONs aus RESULTS_DIR und testet
+# jede Konfiguration per paired Bootstrap gegen BASE (Standard: bm25).
+#
+# Beispiele:
+#   make significance-test
+#   make significance-test RESULTS_DIR=results/components_expert BASE=bm25
+significance-test:
+	$(PYTHON) -m $(SIGNIFICANCE_SCRIPT) \
+		--results-dir $(RESULTS_DIR) \
+		--baseline $(BASE)
 
 
 qrel-eval:

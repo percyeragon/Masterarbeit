@@ -200,6 +200,76 @@ def strip_pp_suffix(model_name: str) -> str:
     return re.sub(r"\+pp(_[A-Za-z0-9]+)?", "", model_name)
 
 
+# Erklärtext je Abkürzungs-Code, der in einem Modell-Tag auftauchen kann
+# (z.B. "bm25+qe+kg+ce+pp_compound_splitting"). Wird für die Legende unter
+# den Heatmap-Plots genutzt, damit die kompakten Zeilen-Labels lesbar bleiben.
+MODEL_TAG_LEGEND = {
+    "bm25": "BM25 = lexikalische Suche (Okapi BM25)",
+    "dense": "Dense = Embedding-basierte Suche",
+    "rrf": "RRF = Reciprocal Rank Fusion (BM25 + Dense)",
+    "alpha": "Alpha = gewichtete Score-Fusion (BM25 + Dense)",
+    "xgb": "XGB = gelernte Fusion (XGBoost)",
+    "qe": "QE = Query Expansion",
+    "kg": "KG = Knowledge-Graph-Reranking",
+    "ce": "CE = Cross-Encoder-Reranking",
+    "pp": "PP = Preprocessing-Stufe (siehe Suffix-Name)",
+}
+
+# Feste Anzeigereihenfolge für die Legende, unabhängig davon, in welcher
+# Reihenfolge die Codes in den Tags auftreten.
+_MODEL_TAG_LEGEND_ORDER = ["bm25", "dense", "rrf", "alpha", "xgb", "qe", "kg", "ce", "pp"]
+
+
+def _build_model_tag_legend(model_tags):
+    """Ermittelt, welche Abkürzungs-Codes in den übergebenen Modell-Tags
+    tatsächlich vorkommen, und baut daraus eine Legenden-Zeile, die nur die
+    dort auch benutzten Codes erklärt (statt immer alle neun aufzulisten)."""
+    used_codes = set()
+    for tag in model_tags:
+        for token in str(tag).split("+"):
+            code = "pp" if token.startswith("pp_") else token
+            if code in MODEL_TAG_LEGEND:
+                used_codes.add(code)
+    ordered = [code for code in _MODEL_TAG_LEGEND_ORDER if code in used_codes]
+    return "   |   ".join(MODEL_TAG_LEGEND[code] for code in ordered)
+
+
+# Anzeigeschreibweise je Code, wie sie auch in MODEL_TAG_LEGEND verwendet
+# wird (Akronyme groß, "Dense"/"Alpha" nur am Anfang groß) -- für die
+# Zeilen-Labels der Heatmap, damit sie zur Legende passen.
+_MODEL_TAG_DISPLAY = {
+    "bm25": "BM25",
+    "dense": "Dense",
+    "rrf": "RRF",
+    "alpha": "Alpha",
+    "xgb": "XGB",
+    "qe": "QE",
+    "kg": "KG",
+    "ce": "CE",
+}
+
+# pp_<stage_name> -> lesbarer Stufenname ohne führende Ziffer, abgeleitet aus
+# PP_STAGE_PLOT_LABELS (z.B. "compound_splitting" -> "Komposita-Splitting").
+_PP_LABEL_TO_TEXT = {
+    PP_STAGE_ORDER[stage]: PP_STAGE_PLOT_LABELS[stage].split(" ", 1)[1]
+    for stage in range(1, len(PP_STAGE_ORDER))
+}
+
+
+def _format_model_tag_label(tag):
+    """Baut aus einem rohen Modell-Tag (z.B. "bm25+qe+kg+pp_compound_splitting")
+    ein Zeilen-Label in derselben Schreibweise wie die Legende
+    (z.B. "BM25 + QE + KG + PP: Komposita-Splitting")."""
+    parts = []
+    for token in str(tag).split("+"):
+        if token.startswith("pp_"):
+            stage_name = token[len("pp_"):]
+            parts.append(f"PP: {_PP_LABEL_TO_TEXT.get(stage_name, stage_name)}")
+        else:
+            parts.append(_MODEL_TAG_DISPLAY.get(token, token))
+    return " + ".join(parts)
+
+
 # =====================================================
 # GROUPED BAR PLOT
 # =====================================================
@@ -253,16 +323,21 @@ def plot_metrics_heatmap(
     k=10,
     sort_by=None,
     annotate=None,
-    max_annot_rows=35,
+    max_annot_rows=150,
+    show_legend=True,
 ):
     """Heatmap: alle Modell-Tags (Zeilen) x die fünf Standardmetriken (Spalten)
     für einen gegebenen k-Wert. Zeigt im Gegensatz zu plot_metrics() nicht nur
     Top-N, sondern alle Konfigurationen aus der grid_summary.csv, sortiert
     nach `sort_by` (Standard: nDCG@k).
 
-    `annotate=None` (Standard) schaltet die Zahlenwerte pro Zelle automatisch
-    ab, sobald mehr als `max_annot_rows` Modelle geplottet werden, weil die
-    Schrift sonst unleserlich wird. Explizit True/False erzwingt das Verhalten.
+    `annotate=None` (Standard) schreibt die Scores in jede Zelle und
+    verkleinert dafür die Schrift mit wachsender Zeilenzahl; erst jenseits
+    von `max_annot_rows` Modellen wird die Annotation automatisch abgeschaltet,
+    weil sie sonst nicht mehr lesbar wäre. Explizit True/False erzwingt das
+    Verhalten. `show_legend=True` schreibt eine Legenden-Zeile unter den Plot,
+    die die im Datensatz tatsächlich vorkommenden Abkürzungen (bm25, qe, kg,
+    ce, pp, ...) der Modell-Tags ausschreibt.
     """
 
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
@@ -281,14 +356,23 @@ def plot_metrics_heatmap(
     if annotate is None:
         annotate = len(matrix) <= max_annot_rows
 
+    # Je mehr Zeilen, desto kleiner muss die Annotation-Schrift werden, damit
+    # die Scores noch in die Zellen passen.
+    annot_fontsize = max(4.5, min(7.5, 260 / max(len(matrix), 1)))
+
+    legend_text = _build_model_tag_legend(matrix.index) if show_legend else ""
+    matrix.index = [_format_model_tag_label(tag) for tag in matrix.index]
+
     fig_height = max(4.0, 0.32 * len(matrix) + 1.8)
-    plt.figure(figsize=(9, fig_height))
+    if legend_text:
+        fig_height += 0.6
+    plt.figure(figsize=(11, fig_height))
 
     ax = sns.heatmap(
         matrix,
         annot=annotate,
         fmt=".3f",
-        annot_kws={"size": 7.5},
+        annot_kws={"size": annot_fontsize},
         cmap="viridis",
         linewidths=0.4,
         linecolor="white",
@@ -303,7 +387,21 @@ def plot_metrics_heatmap(
         pad=14,
     )
 
-    plt.tight_layout()
+    if legend_text:
+        wrapped_legend = "\n".join(textwrap.wrap(legend_text, width=110))
+        plt.gcf().text(
+            0.01,
+            0.005,
+            wrapped_legend,
+            ha="left",
+            va="bottom",
+            fontsize=8,
+            color="#2f2f2f",
+        )
+        plt.tight_layout(rect=[0, 0.09, 1, 1])
+    else:
+        plt.tight_layout()
+
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -576,6 +674,62 @@ def plot_bootstrap_distribution(
 
     print(f"[OK] Saved bootstrap distribution plot to {save_path}")
 
+
+def plot_win_loss_distribution(
+    win,
+    tie,
+    loss,
+    save_path="results/plots/win_loss_distribution.png",
+    title="Win/Loss pro Query",
+):
+    """Render a single horizontal stacked bar showing the win/tie/loss split
+    of a configuration against a baseline, aggregated over all shared
+    per-query scores (see significance_test.py for how the counts are
+    derived)."""
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    total = win + tie + loss
+    if total == 0:
+        raise ValueError("win + tie + loss must not be zero")
+
+    segments = [
+        ("Win", win, "#54a24b"),
+        ("Tie", tie, "#b0b0b0"),
+        ("Loss", loss, "#e45756"),
+    ]
+
+    fig, ax = plt.subplots(figsize=(8, 2.2))
+    left = 0.0
+    for label, count, color in segments:
+        share = count / total
+        ax.barh(0, share, left=left, color=color, edgecolor="white")
+        if share > 0.04:
+            ax.text(
+                left + share / 2,
+                0,
+                f"{label}\n{count} ({share * 100:.1f}%)",
+                ha="center",
+                va="center",
+                fontsize=10,
+                color="white" if label != "Tie" else "#2f2f2f",
+            )
+        left += share
+
+    ax.set_xlim(0, 1)
+    ax.set_yticks([])
+    ax.set_xticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.set_title(title)
+
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[OK] Saved win/loss distribution plot to {save_path}")
+
+
 def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
     """Create the single cleaned-up comparison plot requested for the grid results."""
     output_path = Path(output_dir)
@@ -593,12 +747,7 @@ def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
         model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
     )
 
-    plot_preprocessing_gain(
-        df,
-        save_path=str(output_path / f"preprocessing_gain_k{k}.png"),
-        k=k,
-        model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
-    )
+
 
     plot_metrics_heatmap(
         df,
