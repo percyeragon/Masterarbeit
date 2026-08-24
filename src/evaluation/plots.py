@@ -748,7 +748,12 @@ def generate_clean_plot_suite(df, output_dir="results/plots", k=10, top_n=10):
     )
 
 
-
+    plot_preprocessing_gain(
+        df,
+        save_path=str(output_path / f"preprocessing_gain_k{k}.png"),
+        k=k,
+        model_order=["bm25", "dense", "rrf", "alpha", "xgb"],
+    )
     plot_metrics_heatmap(
         df,
         save_path=str(output_path / f"metrics_heatmap_k{k}.png"),

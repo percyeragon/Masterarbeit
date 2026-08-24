@@ -120,7 +120,7 @@ logging.basicConfig(level=logging.INFO)
 # KONFIGURATION
 # =====================================================
 
-DATASET_DIR = Path("data/processed/jobs_interamt_expert")
+DATASET_DIR = Path("data/processed/jobs_interamt_log_queries")
 CORPUS_PATH = DATASET_DIR / "corpus.jsonl"
 QUERIES_PATH = DATASET_DIR / "queries.jsonl"
 QRELS_PATH = DATASET_DIR / "qrels" / "test.tsv"

@@ -185,7 +185,7 @@ def main():
     print("\n=== RESULTS ===")
     print(df.sort_values(ndcg_col, ascending=False))
 
-    generate_clean_plot_suite(df, output_dir=str(result_dir), k=args.k)
+    generate_clean_plot_suite(df, output_dir=str(result_dir), k=100)
 
     print("\nPlot regenerated.")
 
