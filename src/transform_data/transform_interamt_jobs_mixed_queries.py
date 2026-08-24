@@ -60,6 +60,67 @@ def parse_tv(raw):
             bf = BEFRISTUNG_MAP[p]
     return az, bf
 
+# Mapping der "type"-Discriminator-Werte aus dienstverhaeltnise[] sowie des
+# "bewerbungsprozess"-Enums auf lesbare Labels fürs corpus.jsonl -- 1:1
+# übernommen aus transform_interamt_jobs_expert_queries.py, damit alle drei
+# Datasets dieselben Labels für DocumentDetails im REST-Service liefern.
+DIENSTVERHAELTNIS_TYPE_LABELS = {
+    "ANGESTELLTER":       "Angestellter",
+    "BEAMTER":             "Beamter",
+    "DUALES_STUDIUM":      "Duales Studium",
+    "PRAKTIKUM":           "Praktikum",
+    "BEAMTENANWAERTER":    "Beamtenanwärter",
+    "AUSBILDUNG":          "Ausbildung",
+    "RUHESTAND":           "Ruhestand",
+}
+
+BEWERBUNGSPROZESS_LABELS = {
+    "ONLINE": "Online-Bewerbung",
+    "ONLINE_URL_BEHOERDE": "Online-Bewerbung über Behörden-Portal",
+    "OHNE_SYSTEMUNTERSTUETZUNG": "Ohne Online-System (z.B. E-Mail/Post)",
+}
+
+
+def normalize_dienstverhaeltnisse(items):
+    labels = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        raw_type = str(item.get("type", "")).strip().upper()
+        if not raw_type:
+            continue
+        label = DIENSTVERHAELTNIS_TYPE_LABELS.get(raw_type, raw_type.replace("_", " ").title())
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def normalize_einsatzorte(items):
+    result = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        ort = str(item.get("ort", "") or "").strip() or None
+        bundesland = str(item.get("bundesland", "") or "").strip() or None
+        plz = str(item.get("plz", "") or "").strip() or None
+        lat_raw = item.get("latitude")
+        lon_raw = item.get("longitude")
+        try:
+            lat = float(lat_raw) if lat_raw not in (None, "") else None
+            lon = float(lon_raw) if lon_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            lat, lon = None, None
+        if ort is None and bundesland is None and plz is None and lat is None and lon is None:
+            continue
+        result.append({
+            "ort": ort,
+            "bundesland": bundesland,
+            "plz": plz,
+            "latitude": lat,
+            "longitude": lon,
+        })
+    return result
+
 # =====================================================
 # TEXT-HELPERS
 # =====================================================
@@ -335,6 +396,21 @@ for idx, rec in enumerate(records):
     desc_snippet = extract_best_snippet(raw_desc)
     desc_kws     = extract_keywords(desc_clean, n=6)
 
+    # Zusätzliche, rein additive Corpus-Felder für DocumentDetails im
+    # REST-Service (siehe build_document_details() dort) -- bisher fehlten
+    # diese komplett im Corpus, obwohl der Rohdatensatz sie hat (verglichen
+    # mit transform_interamt_jobs_expert_queries.py, das dieselben Felder
+    # bereits schreibt).
+    dienstverhaeltnis_labels = normalize_dienstverhaeltnisse(rec.get("dienstverhaeltnise"))
+    einsatzorte_normalized   = normalize_einsatzorte(rec.get("einsatzorte"))
+    behoerde_url             = get_str(rec, "behoerdeUrl") or None
+    kennung                  = get_str(rec, "kennung") or None
+    veroeffentlicht_am       = get_str(rec, "datumVeroeffentlicht") or get_str(rec, "datumLiveVom") or None
+    bewerbungsfrist          = get_str(rec, "datumBewerbungsfrist") or None
+    bewerbungsprozess_raw    = get_str(rec, "bewerbungsprozess")
+    bewerbungsprozess        = BEWERBUNGSPROZESS_LABELS.get(bewerbungsprozess_raw, bewerbungsprozess_raw or None)
+    anzahl_posten            = rec.get("anzahlPosten")
+
     processed.append({
         "_id":          f"job_{idx}",
         "raw_title":    raw_title,
@@ -349,6 +425,14 @@ for idx, rec in enumerate(records):
         "desc_clean":   desc_clean,
         "desc_snippet": desc_snippet,
         "desc_kws":     desc_kws,
+        "dienstverhaeltnis": dienstverhaeltnis_labels,
+        "einsatzorte":       einsatzorte_normalized,
+        "behoerde_url":      behoerde_url,
+        "kennung":           kennung,
+        "veroeffentlicht_am": veroeffentlicht_am,
+        "bewerbungsfrist":   bewerbungsfrist,
+        "bewerbungsprozess": bewerbungsprozess,
+        "anzahl_posten":     anzahl_posten,
     })
 
 # =====================================================
@@ -388,6 +472,22 @@ with open(OUTPUT_CORPUS, "w", encoding="utf-8") as f:
             "_id":   p["_id"],
             "title": p["raw_title"],
             "text":  " ".join(parts),
+            # --- Zusätzliche strukturierte Felder für Filterung/Anzeige ---
+            "dienstverhaeltnis":    p["dienstverhaeltnis"] or None,
+            "bereich":              p["aufgaben"] or None,
+            "fachrichtung":         p["fachrichtung"] or None,
+            "beschaeftigungsart":   p["arbeitszeit"] or None,
+            "beschaeftigungsdauer": p["befristung"] or None,
+            "dienstort":            p["ort"] or None,
+            "bundesland":           p["bundesland"] or None,
+            "einsatzorte":          p["einsatzorte"] or None,
+            "dienststelle":         p["behoerde"] or None,
+            "url":                  p["behoerde_url"],
+            "kennung":              p["kennung"],
+            "veroeffentlicht_am":   p["veroeffentlicht_am"],
+            "bewerbungsfrist":      p["bewerbungsfrist"],
+            "bewerbungsprozess":    p["bewerbungsprozess"],
+            "anzahl_posten":        p["anzahl_posten"],
         }, ensure_ascii=False) + "\n")
 
 print(f"Corpus-Größe: {len(processed)}")

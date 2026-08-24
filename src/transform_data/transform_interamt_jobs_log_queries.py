@@ -139,6 +139,96 @@ def get_ort(rec):
     return ort, bl
 
 
+# Mappings/Normalisierer für die zusätzlichen, rein additiven Corpus-Felder
+# (siehe transform_interamt_jobs_expert_queries.py, von dort 1:1 übernommen,
+# damit beide Datasets dieselben lesbaren Labels für DocumentDetails im
+# REST-Service liefern). Beeinflussen NICHT die Qrel-Scoring-Constraints
+# oben (get_job_constraints/check_metadata_constraints) - die bleiben auf den
+# rohen Enum-Werten, damit sich die bestehenden Qrels nicht ändern.
+ARBEITSZEIT_MAP = {
+    "VOLLZEIT": "Vollzeit",
+    "TEILZEIT": "Teilzeit",
+    "BEIDES_MOEGLICH": "Vollzeit oder Teilzeit",
+}
+
+BEFRISTUNG_MAP = {
+    "UNBEFRISTET": "unbefristet",
+    "BEFRISTET": "befristet",
+    "BEFRISTET_OPTION_UNBEFRISTET": "befristet mit Übernahmeoption",
+    "KEINE_ANGABE": "",
+}
+
+DIENSTVERHAELTNIS_TYPE_LABELS = {
+    "ANGESTELLTER": "Angestellter",
+    "BEAMTER": "Beamter",
+    "DUALES_STUDIUM": "Duales Studium",
+    "PRAKTIKUM": "Praktikum",
+    "BEAMTENANWAERTER": "Beamtenanwärter",
+    "AUSBILDUNG": "Ausbildung",
+    "RUHESTAND": "Ruhestand",
+}
+
+BEWERBUNGSPROZESS_LABELS = {
+    "ONLINE": "Online-Bewerbung",
+    "ONLINE_URL_BEHOERDE": "Online-Bewerbung über Behörden-Portal",
+    "OHNE_SYSTEMUNTERSTUETZUNG": "Ohne Online-System (z.B. E-Mail/Post)",
+}
+
+
+def map_arbeitszeit(raw):
+    return ARBEITSZEIT_MAP.get(raw, "")
+
+
+def map_befristung(raw):
+    return BEFRISTUNG_MAP.get(raw, "")
+
+
+def normalize_dienstverhaeltnisse(items):
+    """dienstverhaeltnise[] (bzw. der abweichend benannte 'dienstverhaeltnisse'-
+    Key, siehe get_job_constraints oben) enthält typisierte Objekte -- für
+    Anzeige/Filterung reicht eine flache Liste lesbarer Labels."""
+    labels = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        raw_type = str(item.get("type", "")).strip().upper()
+        if not raw_type:
+            continue
+        label = DIENSTVERHAELTNIS_TYPE_LABELS.get(raw_type, raw_type.replace("_", " ").title())
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def normalize_einsatzorte(items):
+    """einsatzorte[] strukturiert (Ort/Bundesland/PLZ/Koordinaten) weitergeben,
+    statt nur den ersten Eintrag flach zu übernehmen (siehe get_ort)."""
+    result = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        ort = str(item.get("ort", "") or "").strip() or None
+        bundesland = str(item.get("bundesland", "") or "").strip() or None
+        plz = str(item.get("plz", "") or "").strip() or None
+        lat_raw = item.get("latitude")
+        lon_raw = item.get("longitude")
+        try:
+            lat = float(lat_raw) if lat_raw not in (None, "") else None
+            lon = float(lon_raw) if lon_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            lat, lon = None, None
+        if ort is None and bundesland is None and plz is None and lat is None and lon is None:
+            continue
+        result.append({
+            "ort": ort,
+            "bundesland": bundesland,
+            "plz": plz,
+            "latitude": lat,
+            "longitude": lon,
+        })
+    return result
+
+
 def _first_present(rec, *keys):
     """Gibt den Wert des ersten vorhandenen, nicht-leeren Keys zurück.
     Für Felder, deren genauer Name im rohen Interamt-JSON unsicher ist,
@@ -591,6 +681,26 @@ def main():
 
         constraints = get_job_constraints(rec)
         constraints["fachrichtung_text"] = f"{fachrichtung} {aufgaben}"
+
+        # Zusätzliche, rein additive Corpus-Felder für DocumentDetails im
+        # REST-Service (siehe build_document_details() dort) -- bisher fehlten
+        # diese komplett im Corpus, obwohl der Rohdatensatz sie hat (verglichen
+        # mit transform_interamt_jobs_expert_queries.py, das dieselben Felder
+        # bereits schreibt).
+        dienstverhaeltnis_labels = normalize_dienstverhaeltnisse(
+            rec.get("dienstverhaeltnise") or rec.get("dienstverhaeltnisse")
+        )
+        einsatzorte_normalized = normalize_einsatzorte(rec.get("einsatzorte"))
+        behoerde = get_str(rec, "behoerde") or None
+        behoerde_url = get_str(rec, "behoerdeUrl") or None
+        kennung = get_str(rec, "kennung") or None
+        veroeffentlicht_am_display = get_str(rec, "datumVeroeffentlicht") or get_str(rec, "datumLiveVom") or None
+        bewerbungsfrist = get_str(rec, "datumBewerbungsfrist") or None
+        bewerbungsprozess_raw = get_str(rec, "bewerbungsprozess")
+        bewerbungsprozess = BEWERBUNGSPROZESS_LABELS.get(bewerbungsprozess_raw, bewerbungsprozess_raw or None)
+        anzahl_posten = rec.get("anzahlPosten")
+        beschaeftigungsart_label = map_arbeitszeit(get_str(rec, "teilzeitVollzeit")) or None
+        beschaeftigungsdauer_label = map_befristung(get_str(rec, "beschaeftigungsdauer")) or None
         if constraints["dienstverhaeltnis_types"]:
             field_coverage["dienstverhaeltnis_types"] += 1
         if constraints["teilzeit"]:
@@ -615,6 +725,19 @@ def main():
             "title_tokens": title_tokens,
             "body_tokens": body_tokens,
             "constraints": constraints,
+            "fachrichtung": fachrichtung or None,
+            "bereich": get_list(rec, "aufgabenbereich") or None,
+            "dienstverhaeltnis": dienstverhaeltnis_labels or None,
+            "beschaeftigungsart": beschaeftigungsart_label,
+            "beschaeftigungsdauer": beschaeftigungsdauer_label,
+            "einsatzorte": einsatzorte_normalized or None,
+            "dienststelle": behoerde,
+            "url": behoerde_url,
+            "kennung": kennung,
+            "veroeffentlicht_am": veroeffentlicht_am_display,
+            "bewerbungsfrist": bewerbungsfrist,
+            "bewerbungsprozess": bewerbungsprozess,
+            "anzahl_posten": anzahl_posten,
         })
 
     if processed:
@@ -661,6 +784,20 @@ def main():
                 "text": job["text"],
                 "dienstort": job["ort"] or None,
                 "bundesland": job["bundesland"] or None,
+                # --- Zusätzliche strukturierte Felder für Filterung/Anzeige ---
+                "dienstverhaeltnis": job["dienstverhaeltnis"],
+                "bereich": job["bereich"],
+                "fachrichtung": job["fachrichtung"],
+                "beschaeftigungsart": job["beschaeftigungsart"],
+                "beschaeftigungsdauer": job["beschaeftigungsdauer"],
+                "einsatzorte": job["einsatzorte"],
+                "dienststelle": job["dienststelle"],
+                "url": job["url"],
+                "kennung": job["kennung"],
+                "veroeffentlicht_am": job["veroeffentlicht_am"],
+                "bewerbungsfrist": job["bewerbungsfrist"],
+                "bewerbungsprozess": job["bewerbungsprozess"],
+                "anzahl_posten": job["anzahl_posten"],
             }, ensure_ascii=False) + "\n")
 
     with open(output_dir / "queries.jsonl", "w", encoding="utf-8") as f:
